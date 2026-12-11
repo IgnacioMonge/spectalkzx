@@ -7,21 +7,21 @@
     },
     {
       "name": "SPECTALK.TAP",
-      "sha256": "45b00935ed33b1a0bc928681552268b5a14ef17661f958ee52b769f49e6074a1",
-      "size": 42110
+      "sha256": "cc4f396ed139577d2e7743ac7f95ecdca3a1703796eae461433638a74b6f4f45",
+      "size": 40768
     },
     {
       "name": "SPECTALK.OVL",
-      "sha256": "776ef708fa88960321b01d6d98d4379381cc8373437d859e9c17b3c04d2d50fe",
-      "size": 16984
+      "sha256": "9f0032ec3c5a960cb4181283fc91c2a98636a35ee3b931ba4ee19a158e94831c",
+      "size": 19994
     },
     {
       "name": "SPECTALK.DAT",
-      "sha256": "579fdd7d44dff0d0ccd7f949827964a988e7ae7b2d7436dab8f66ce53b27a066",
-      "size": 16829
+      "sha256": "8ba0cb1460d7bb01f7ecd10e26aeeb879542b48146fd556c69e67957193ca78e",
+      "size": 47902
     }
   ],
   "minimum_firmware": "1.0",
   "resource": "SpecTalkZX",
-  "version": "1.4.2"
+  "version": "1.5.0"
 }

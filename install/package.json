@@ -7,13 +7,13 @@
     },
     {
       "name": "SPCTX.INS",
-      "sha256": "774c0dae6965540071cba8e01d88e35d300ce194e5fd97545cc8ecff3aff7642",
-      "size": 3313
+      "sha256": "bb964b89502544e58aef6dfa141b30ea4cbb56d5a3e7f350816842031bd0a31a",
+      "size": 3334
     },
     {
       "name": "SPCTX.PKG",
-      "sha256": "c4cb90e52144393f6b6d406a28149e56a80f0adbd6f0b5ff9c1e5b75827eaed3",
-      "size": 44880
+      "sha256": "9b398da40fd0f8ef616b620bb32c3d1a5be84e2c54c17eb6c3611eb1b04de3d1",
+      "size": 66967
     },
     {
       "name": "SPCTX.SCR",
@@ -23,5 +23,5 @@
   ],
   "minimum_firmware": "1.0",
   "resource": "SpecTalkZX",
-  "version": "1.4.2"
+  "version": "1.5.0"
 }
