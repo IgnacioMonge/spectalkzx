@@ -17,23 +17,19 @@ static uint8_t classic_wait_connect(uint16_t max_frames) __z88dk_fastcall
         if (in_inkey() == KEY_BREAK) return NET_CONNECT_CANCELLED;
         if (!try_read_line_nodrain()) continue;
         if (rx_last_len < 2) {
-            rx_pos = 0;
             continue;
         }
 
         h2 = *(uint16_t *)rx_line;
         if ((h2 == 0x4F43 && rx_last_len == 7) ||
             h2 == 0x4C41 || h2 == 0x4B4F) {
-            rx_pos = 0;
             return NET_CONNECT_OK;
         }
-        if (h2 == 0x4E44) { rx_pos = 0; return NET_CONNECT_DNS_FAILED; }
+        if (h2 == 0x4E44) return NET_CONNECT_DNS_FAILED;
         if (h2 == 0x4C43 || h2 == 0x6F63) {
-            rx_pos = 0;
             return NET_CONNECT_REFUSED;
         }
-        if (h2 == 0x5245) { rx_pos = 0; return NET_CONNECT_ERROR; }
-        rx_pos = 0;
+        if (h2 == 0x5245) return NET_CONNECT_ERROR;
     }
     return NET_CONNECT_TIMEOUT;
 }
@@ -64,13 +60,12 @@ uint8_t classic_net_connect(const char *host, const char *port,
 uint8_t classic_net_start_stream(void)
 {
     wait_drain(20);
-    rb_tail = rb_head;
-    rx_pos = 0;
+    reset_rx_state();
 
     uart_send_line("AT+CIPMODE=1");
     if (!wait_for_response(S_OK, 100)) return NET_STREAM_MODE_FAILED;
 
-    wait_drain(20);
+    /* CIPMODE has completed; CIPSEND waits for its own prompt. */
     uart_send_string("AT+CIPSEND\r\n");
     if (!wait_for_prompt_char('>', TIMEOUT_PROMPT)) {
         return NET_STREAM_PROMPT_FAILED;
@@ -85,9 +80,16 @@ void classic_net_close(void)
     if (uart_tx_failed) return; /* A partial command must not be retried. */
 
     if (connection_state >= STATE_TCP_CONNECTED) {
+#ifdef SPECTALK_NEXT
+        uint8_t guard = (uint8_t)(next_clock_second() >> 6) + 12;
+        for (i = 0; i < guard; i++) { frame_wait(); flush_all_rx_buffers(); }
+        ay_uart_send('+'); ay_uart_send('+'); ay_uart_send('+');
+        for (i = 0; i < guard; i++) { frame_wait(); flush_all_rx_buffers(); }
+#else
         for (i = 0; i < 65; i++) { frame_wait(); flush_all_rx_buffers(); }
         ay_uart_send('+'); ay_uart_send('+'); ay_uart_send('+');
         for (i = 0; i < 55; i++) { frame_wait(); flush_all_rx_buffers(); }
+#endif
     }
 
     uart_send_line(S_AT_CIPCLOSE);

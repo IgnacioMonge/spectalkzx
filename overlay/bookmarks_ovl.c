@@ -9,7 +9,6 @@
 #define BM_FIRST_ROW 6
 #define BM_LAST_ROW 19
 #define BM_INDENT 4
-#define BM_ACTIVE_NONE 0xff
 #define BM_AUTOLOGIN 0x80
 #define BM_OCCUPIED 0x80
 #define BM_ROW_MASK 0x7f
@@ -71,6 +70,29 @@ static const char *bm_path_alt(uint8_t slot) __z88dk_fastcall
 }
 #endif
 
+/* Swap separators only in display scratch; byte 31 stores a literal pipe. */
+static void bm_display_fields(char *p) __z88dk_fastcall __naked
+{
+    (void)p;
+    __asm
+bm_display_loop:
+    ld a,(hl)
+    or a
+    ret z
+    cp '|'
+    jr z,bm_display_separator
+    cp 31
+    jr nz,bm_display_next
+    ld (hl),'|'
+    jr bm_display_next
+bm_display_separator:
+    ld (hl),31
+bm_display_next:
+    inc hl
+    jr bm_display_loop
+    __endasm;
+}
+
 static const char *bm_line(uint8_t slot) __z88dk_fastcall
 {
     uint16_t n;
@@ -90,111 +112,253 @@ static const char *bm_line(uint8_t slot) __z88dk_fastcall
     n = esx_result;
     esx_fclose();
     input_cache_invalidate();
-    if (!n || n >= BM_LINE_MAX) return 0;
+    if (!n || n >= BM_LINE_MAX || !overlay_slot[0]) return 0;
     overlay_slot[n] = 0;
+    bm_display_fields((char *)overlay_slot);
     return (const char *)overlay_slot;
 }
 
-static uint8_t bm_server_eq(const char *p) __z88dk_fastcall
+/* Match the endpoint without applying a bookmark or changing live config. */
+static uint8_t bm_server_eq(const char *p) __z88dk_fastcall __naked
 {
-    const char *s = irc_server;
-    if (!p) return 0;
-    while (*s && *p == *s) {
-        p++;
-        s++;
-    }
-    return (!*s && *p == '|');
-}
-
-static uint8_t bm_current_active(void)
-{
-    uint8_t slot = bookmark_active_slot & BOOKMARK_SLOT_MASK;
-    if (slot) return (uint8_t)(slot - 1);
-    if (!bookmark_active_slot && autoconnect && irc_server[0]) {
-        for (slot = 0; slot < BM_USER_SLOTS; slot++) {
-            if (bm_server_eq(bm_line(slot))) {
-                bookmark_active_slot = (uint8_t)(slot + 1) | BOOKMARK_INFERRED;
-                if (autojoin) bookmark_active_slot |= BM_AUTOLOGIN;
-                return slot;
-            }
-        }
-    }
-    return BM_ACTIVE_NONE;
+    (void)p;
+    __asm
+    ld a,h
+    or l
+    jr z,bm_endpoint_no
+    ld de,_irc_server
+bm_host_loop:
+    ld a,(de)
+    or a
+    jr z,bm_host_end
+    cp (hl)
+    jr z,bm_host_next
+    xor (hl)
+    cp 32
+    jr nz,bm_endpoint_no
+    ld a,(de)
+    or 32
+    sub 'a'
+    cp 26
+    jr nc,bm_endpoint_no
+bm_host_next:
+    inc hl
+    inc de
+    jr bm_host_loop
+bm_host_end:
+    ld a,(hl)
+    cp 31
+    jr nz,bm_endpoint_no
+    inc hl
+    ld de,_irc_port
+bm_port_loop:
+    ld a,(de)
+    or a
+    jr z,bm_port_end
+    cp (hl)
+    jr nz,bm_endpoint_no
+    inc hl
+    inc de
+    jr bm_port_loop
+bm_port_end:
+    ld a,(hl)
+    cp 31
+    jr nz,bm_endpoint_no
+    ld hl,1
+    ret
+bm_endpoint_no:
+    ld hl,0
+    ret
+    __endasm;
 }
 
 static const char *bm_skip_field(const char *p)
 {
-    while ((uint8_t)*p >= 32 && *p != '|') p++;
-    if (*p == '|') p++;
+    while ((uint8_t)*p >= 32) p++;
+    if (*p == 31) p++;
     return p;
 }
 
-static void bm_server_row(uint8_t slot, uint8_t row, const char *p)
+static void bm_server_row(uint8_t slot, uint8_t row, const char *p) __naked
 {
-    char line[64];
-    char *q = line;
-    char *end = line + 62;
-    const char *s;
-    uint8_t attr = p ? theme_attrs[10] : theme_attrs[TATTR_MSG_TIME];
-
-    clear_line(row, theme_attrs[TATTR_MAIN_BG]);
-
-    *q++ = (slot == bookmark_sel) ? '>' : ' ';
-    *q++ = (uint8_t)('1' + slot);
-    *q++ = '.';
-    *q++ = ' ';
-
-    if (!p) {
-        p = bm_empty;
-        while (*p) *q++ = *p++;
-    } else {
-        while ((uint8_t)*p >= 32 && *p != '|' && q < end) *q++ = *p++;
-        if (*p && *p != '|') q[-1] = '>';
-        if (*p == '|') p++;
-        if ((uint8_t)*p >= 32 && *p != '|' && q < end) {
-            *q++ = ':';
-            while ((uint8_t)*p >= 32 && *p != '|' && q < end) *q++ = *p++;
-        }
-        while ((uint8_t)*p >= 32 && *p != '|') p++;
-        if (*p == '|') p++;
-        if ((uint8_t)*p >= 32 && *p != '|' && q < end - 1) {
-            *q++ = ' ';
-            *q++ = 'P';
-        }
-        if ((bookmark_active_slot & BOOKMARK_SLOT_MASK) == slot + 1) {
-            s = bm_autocon;
-            while (*s && q < end) *q++ = *s++;
-            if (bookmark_active_slot & BM_AUTOLOGIN) {
-                s = bm_autojoin;
-                while (*s && q < end) *q++ = *s++;
-            }
-            if (q < end) *q++ = ')';
-        }
-    }
-    *q = 0;
-    print_str64(row, 0, line, attr);
+    (void)slot; (void)row; (void)p;
+    __asm
+    push ix
+    ld ix,0
+    add ix,sp
+    ld hl,-65                       ; line[64], then saved attribute at IX-1
+    add hl,sp
+    ld sp,hl
+    ld l,(ix+6)
+    ld h,(ix+7)
+    ld a,h
+    or l
+    ld a,(_theme_attrs+TATTR_MSG_JOIN)
+    jr nz,bms_attr
+    ld a,(_theme_attrs+TATTR_MSG_TIME)
+bms_attr:
+    ld (ix-1),a
+    ld a,(_theme_attrs+TATTR_MAIN_BG)
+    ld b,a
+    ld c,(ix+5)
+    push bc
+    call _clear_line
+    ld hl,0
+    add hl,sp
+    ex de,hl                        ; DE = q
+    ld a,(_bookmark_sel)
+    cp (ix+4)
+    ld a,' '
+    jr nz,bms_mark
+    ld a,'>'
+bms_mark:
+    ld (de),a
+    inc de
+    ld a,(ix+4)
+    add a,'1'
+    ld (de),a
+    inc de
+    ld a,'.'
+    ld (de),a
+    inc de
+    ld a,' '
+    ld (de),a
+    inc de
+    ld c,58                         ; bytes left before line+62
+    ld l,(ix+6)
+    ld h,(ix+7)
+    ld a,h
+    or l
+    jr nz,bms_server
+    ld hl,_bm_empty
+    call bms_copy
+    jr bms_print
+bms_server:
+    call bms_copy
+    ld a,(hl)
+    or a
+    jr z,bms_port
+    cp 31
+    jr z,bms_port
+    dec de
+    ld a,'>'
+    ld (de),a
+    inc de
+bms_port:
+    ld a,(hl)
+    cp 31
+    jr nz,bms_port_test
+    inc hl
+bms_port_test:
+    ld a,(hl)
+    cp 32
+    jr c,bms_skip_port
+    ld a,c
+    or a
+    jr z,bms_skip_port
+    ld a,':'
+    ld (de),a
+    inc de
+    dec c
+    call bms_copy
+bms_skip_port:
+    ld a,(hl)
+    cp 32
+    jr c,bms_password
+    inc hl
+    jr bms_skip_port
+bms_password:
+    cp 31
+    jr nz,bms_password_test
+    inc hl
+bms_password_test:
+    ld a,(hl)
+    cp 32
+    jr c,bms_active
+    ld a,c
+    cp 2
+    jr c,bms_active
+    ld a,' '
+    ld (de),a
+    inc de
+    ld a,'P'
+    ld (de),a
+    inc de
+    dec c
+    dec c
+bms_active:
+    ld a,(_bookmark_active_slot)
+    and BOOKMARK_SLOT_MASK
+    ld b,a
+    ld a,(ix+4)
+    inc a
+    cp b
+    jr nz,bms_print
+    ld hl,_bm_autocon
+    call bms_copy
+    ld a,(_bookmark_active_slot)
+    and BM_AUTOLOGIN
+    jr z,bms_close
+    ld hl,_bm_autojoin
+    call bms_copy
+bms_close:
+    ld a,c
+    or a
+    jr z,bms_print
+    ld a,')'
+    ld (de),a
+    inc de
+bms_print:
+    xor a
+    ld (de),a
+    ld hl,0
+    add hl,sp
+    ld a,(ix-1)
+    push af
+    inc sp
+    push hl
+    ld c,(ix+5)
+    ld b,0
+    push bc
+    call _print_str64
+    ld sp,ix
+    pop ix
+    ret
+    ; The three fixed labels also contain only bytes >=32 before their NUL.
+bms_copy:
+    ld a,(hl)
+    cp 32
+    ret c
+    ld a,c
+    or a
+    ret z
+    ld a,(hl)
+    ld (de),a
+    inc de
+    inc hl
+    dec c
+    jr bms_copy
+    __endasm;
 }
 
-static uint8_t bm_channel_rows(const char *p, uint8_t row, uint8_t last_row)
+static uint8_t bm_channel_row(const char *p, uint8_t row)
 {
     char line[64];
     uint8_t n;
 
     if ((uint8_t)*p < 32) return row;
-    while ((uint8_t)*p >= 32 && *p != '|' && row <= last_row) {
-        p = skip_spaces((char *)p);
-        line[0] = ' ';
-        line[1] = ' ';
-        line[2] = ' ';
-        line[3] = ' ';
-        n = BM_INDENT;
-        while ((uint8_t)*p >= 32 && *p != '|' && n < 62) {
-            line[n++] = *p++;
-            if (p[-1] == ',' && n > 45) break;
-        }
-        line[n] = 0;
-        print_str64(row++, 0, line, theme_attrs[TATTR_MSG_CHAN]);
+    p = skip_spaces((char *)p);
+    line[0] = ' ';
+    line[1] = ' ';
+    line[2] = ' ';
+    line[3] = ' ';
+    n = BM_INDENT;
+    while ((uint8_t)*p >= 32 && n < 62) {
+        line[n++] = *p++;
+        if (p[-1] == ',' && n > 45) break;
     }
+    line[n] = 0;
+    print_str64(row++, 0, line, theme_attrs[TATTR_MSG_CHAN]);
     return row;
 }
 
@@ -202,13 +366,17 @@ static uint8_t bm_item(uint8_t slot, uint8_t row)
 {
     const char *p = bm_line(slot);
 
+    if (!bookmark_active_slot && autoconnect && irc_server[0] && bm_server_eq(p)) {
+        bookmark_active_slot = (uint8_t)(slot + 1) | BOOKMARK_INFERRED;
+        if (autojoin) bookmark_active_slot |= BM_AUTOLOGIN;
+    }
     bookmark_rows[slot] = p ? (uint8_t)(row | BM_OCCUPIED) : row;
     bm_server_row(slot, row++, p);
     if (!p || row > BM_LAST_ROW) return row;
     p = bm_skip_field(p);
     p = bm_skip_field(p);
     p = bm_skip_field(p);
-    return bm_channel_rows(p, row, row);
+    return bm_channel_row(p, row);
 }
 
 void bookmarks_render_ovl(void)
@@ -224,7 +392,6 @@ void bookmarks_list_ovl(void)
     uint8_t i;
     uint8_t row = BM_FIRST_ROW;
 
-    bm_current_active();
     clear_zone(BM_FIRST_ROW, BM_LAST_ROW - BM_FIRST_ROW + 1, theme_attrs[TATTR_MAIN_BG]);
     for (i = 0; i < BM_USER_SLOTS && row <= BM_LAST_ROW; i++)
         row = bm_item(i, row);
@@ -234,7 +401,6 @@ void bookmarks_list_ovl(void)
 void bookmarks_rows_ovl(void)
 {
     uint8_t prev_slot = overlay_slot[0];
-    bm_current_active();
     if (prev_slot < BM_USER_SLOTS)
         bm_server_row(prev_slot, bookmark_rows[prev_slot] & BM_ROW_MASK, bm_line(prev_slot));
     if (prev_slot != bookmark_sel)
@@ -282,7 +448,7 @@ void bookmarks_delete_ovl(void)
         bookmark_active_slot = BM_AUTOLOGIN;  // explicit OFF; preserve live session
         config_dirty = 1;
     }
-    overlay_slot[0] = 1;
     bookmarks_list_ovl();
+    overlay_slot[0] = 1;
 #endif
 }

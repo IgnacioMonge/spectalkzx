@@ -49,6 +49,7 @@ def main():
         return source[start:source.index('; =============================================================================',start)]
     stub = '''
 _next_overlay_active equ 0x7000
+_overlay_mode equ 0x7003
 _rb_head equ 0x7020
 _rb_tail equ 0x7022
 _frame_wait:
@@ -78,7 +79,7 @@ _rb_push:
 '''
     with tempfile.TemporaryDirectory(prefix='next-wait-cpu-') as temporary:
         tmp = Path(temporary)
-        def run(source, target, active):
+        def run(source, target, active, mode=0):
             define = '' if target == 'classic' else '    DEFINE SPECTALK_'+target.upper()+'\n'
             program = define + '''    org 0x8000
     di
@@ -100,6 +101,7 @@ _rb_push:
             memory = bytearray(65536)
             memory[0x8000:0x8000+len(code)] = code
             memory[0x7000] = active
+            memory[0x7003] = mode
             (tmp/'input.bin').write_bytes(memory)
             subprocess.run(['z88dk-ticks','-pc','8000','-start','8000','-end','0','-counter','1000000','-output',str(tmp/'out.bin'),str(tmp/'input.bin')],check=True,capture_output=True,timeout=30)
             memory = (tmp/'out.bin').read_bytes()
@@ -109,10 +111,12 @@ _rb_push:
         assert run(baseline,'next',0)[0] == 32
         assert run(current,'next',0)[0] == 230
         assert run(current,'next',1)[0] == 32
+        for active in (0, 1):
+            assert run(current,'next',active,2)[0] == 0, 'ABOUT must own UART RX during frame waits'
         # Classic gains only the ring-room gate before uartRead; same 230 pushes.
         assert run(current,'classic',0)[0] == run(baseline,'classic',0)[0]
         assert run(current,'spectranext',0) == run(baseline,'spectranext',0)
-    print('Next wait RX: burst regression, 230-byte frame, overlay fallback, IY/SP/DI and unchanged other targets OK; hardware pending')
+    print('Next wait RX: burst regression, 230-byte frame, ABOUT exclusive RX, overlay fallback, IY/SP/DI and unchanged other targets OK; hardware pending')
 
 
 if __name__ == '__main__':

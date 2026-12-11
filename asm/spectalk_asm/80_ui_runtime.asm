@@ -9,7 +9,6 @@ PUBLIC _set_attr_join
 PUBLIC _sys_puts
 PUBLIC _err_puts
 PUBLIC _priv_puts
-PUBLIC _nick_puts
 PUBLIC _join_puts
 PUBLIC _sys_print
 PUBLIC _err_print
@@ -58,8 +57,7 @@ EXTERN _nick_color_mode
 _set_nick_color:
     ld a, (_nick_color_mode)
     or a
-    jr nz, snc_hash
-    jr _set_attr_nick
+    jr z, _set_attr_nick
 snc_hash:
     ld d, 0
 snc_loop:
@@ -109,9 +107,6 @@ _err_puts:
     jr attr_puts
 _priv_puts:
     ld a, (_theme_attrs + 4)
-    jr attr_puts
-_nick_puts:
-    ld a, (_theme_attrs + 11)
     jr attr_puts
 _join_puts:
     ld a, (_theme_attrs + 10)
@@ -259,7 +254,7 @@ ik_keytable:
     defb 'A','S','D','F','G'       ; row 1
     defb 'Q','W','E','R','T'       ; row 2
     defb   7,  6,128,129,  8       ; row 3 (EDIT,CAPSLOCK,TRUEVID,INVVID,LEFT)
-    defb  12,  8,  9, 11, 10       ; row 4 (DELETE,RIGHT,TAB,UP,DOWN)
+    defb  12, 15,  9, 11, 10       ; row 4 (DELETE,GRAPHICS,RIGHT,UP,DOWN)
     defb 'P','O','I','U','Y'       ; row 5
     defb  13, 'L','K','J','H'      ; row 6
     defb   3,0xFF,'M','N','B'      ; row 7 (3=BREAK=CS+SPACE)
@@ -404,7 +399,6 @@ _input_line_start:
 ; void input_line_end(void)
 _input_line_end:
     ld a, (_line_len)
-    jr wm_apply
 
 ; Common tail: A = new_pos, apply cursor move
 wm_apply:
@@ -478,6 +472,9 @@ IFDEF SPECTALK_SPECTRANEXT
     ld hl, resources_close_error
 fm_resources_closed:
 ENDIF
+IFDEF SPECTALK_NEXT
+    call _next_ind_hide     ; preserves HL
+ENDIF
     ; Set border red
     ld a, 2
     out (254), a
@@ -493,11 +490,7 @@ ENDIF
     ; Set attrs for row 11 (32 cells at 0x5960): BRIGHT + RED paper + WHITE ink
     ld hl, 0x5960
     ld a, 0x57
-    ld b, 32
-fm_attr:
-    ld (hl), a
-    inc hl
-    djnz fm_attr
+    call fast_fill_32
     pop hl               ; HL = message
     ; Count string length
     push hl
@@ -567,37 +560,24 @@ _sys_puts_print:
     jp _main_print      ; tail call ? ret pops saved return address
 
 ; void irc_send_cmd1(const char *cmd, const char *p1) __z88dk_callee
-; Calls cdecl irc_send_cmd_internal(cmd, p1, NULL)
 _irc_send_cmd1:
-    pop hl              ; ret addr
+    pop hl              ; return address
     pop de              ; cmd
     pop bc              ; p1
-    push hl             ; save ret addr
-    push ix             ; save IX (irc_send_cmd_internal clobbers it via pop ix)
-    ld hl, 0
-    push hl             ; p2 = NULL
-    push bc             ; p1
-    push de             ; cmd
-    jr isc_do_call      ; OPT-SHRINK: shared tail saves 3B
+    push hl
+; ASM entry: DE = cmd, BC = p1, caller's return address on stack.
+irc_send_cmd1_de_bc:
+    ld hl, 0            ; no trailing parameter
+    jr isc_regs
 
 ; void irc_send_cmd2(const char *cmd, const char *p1, const char *p2) __z88dk_callee
-; Calls cdecl irc_send_cmd_internal(cmd, p1, p2)
 _irc_send_cmd2:
-    pop hl              ; ret addr
+    pop hl              ; return address
     pop de              ; cmd
     pop bc              ; p1
-    ex (sp), hl         ; HL = p2, (SP) = ret addr
-    push ix             ; save IX
-    push hl             ; p2
-    push bc             ; p1
-    push de             ; cmd
-isc_do_call:
-    call _irc_send_cmd_internal
-    pop af              ; cleanup cmd
-    pop af              ; cleanup p1
-    pop af              ; cleanup p2
-    pop ix              ; restore IX
-    ret                 ; return via saved addr
+    ex (sp), hl         ; HL = p2, (SP) = return address
+isc_regs:
+    jp _irc_send_cmd_internal ; DE = cmd, BC = p1, HL = p2; preserves IX/IY
 
 ; uint8_t ensure_args(const char *args, const char *usage) __z88dk_callee
 ; Returns 1 if args non-empty, else calls ui_usage(usage) and returns 0.
@@ -639,12 +619,28 @@ _fast_u8_to_str:
     dec sp              ; FIX: compensate extra byte consumed by pop
     push hl             ; restore return addr
     ex de, hl           ; HL = buf
+fast_u8_to_str_reg:
     call u8_div10
     ld (hl), b          ; buf[0] = tens
     inc hl
     ld a, c
     add a, '0'
     ld (hl), a          ; buf[1] = units
+    ret
+
+; Write HH:MM without NUL; return HL = dst + 5. Preserves IX/IY.
+PUBLIC _format_hhmm
+_format_hhmm:
+    ld a,(_time_hour)
+    ld c,a
+    call fast_u8_to_str_reg
+    inc hl
+    ld (hl),':'
+    inc hl
+    ld a,(_time_minute)
+    ld c,a
+    call fast_u8_to_str_reg
+    inc hl
     ret
 
 ; void print_big_str(uint8_t y, uint8_t col, const char *s, uint8_t attr) __z88dk_callee
@@ -677,20 +673,383 @@ pbs_loop:
     inc hl              ; next char
     jr pbs_loop
 
-; char *sb_put_u8_2d(char *p, uint8_t v) __z88dk_callee
-; Status-bar slot counters are bounded by MAX_CHANNELS=10, so both callsites
-; only ever pass 0..9 and the helper can stay single-digit.
-_sb_put_u8_2d:
-    pop bc              ; return addr
-    pop hl              ; HL = p
-    pop de              ; E = v (1B param, reads 1B extra from caller)
-    dec sp              ; FIX: compensate extra byte consumed by pop
-    push bc             ; restore return addr
-    ld a, e
-    add a, '0'
-    ld (hl), a
-    inc hl              ; HL = next position (return value)
+; char *sb_format_channel(char *p, char *central_limit, uint8_t flags) callee.
+; Stack locals retain cursor/limit/lengths across the existing string helpers.
+_sb_format_channel:
+    pop af
+    pop hl
+    pop bc
+    pop de
+    dec sp
+    push af
+sb_format_regs:
+    call sbs_before_limit
+    ret nc
+    ld a, c
+    sub l
+    cp 2
+    ret c
+    dec bc                     ; content limit excludes ']'
+    push ix
+    push bc
+    push hl
+    push de
+    ld ix, 0
+    add ix, sp                 ; flags/lengths +0, cursor +2, limit +4
+
+    ld hl, 0
+    ld a, (_current_channel_idx)
+    or a
+    jr z, sbf_net_ready
+    call _sb_network_short
+sbf_net_ready:
+    push hl                    ; optional network pointer at IX-2
+    ld e, 0
+    ld a, h
+    or l
+    jr z, sbf_mode
+    call _st_strlen
+    ld e, l
+    inc e                      ; include '@'
+sbf_mode:
+    ld c, 0
+    bit 1, (ix+0)       ; CH_FLAG_QUERY
+    jr nz, sbf_channel
+    ld hl, (_cur_chan_ptr)
+    ld bc, 22           ; ChannelInfo.mode
+    add hl, bc
+    ld c, 0
+    ld a, (hl)
+    or a
+    jr z, sbf_channel
+    call _st_strlen
+    ld c, l
+    inc c
+    inc c                      ; include parentheses
+sbf_channel:
+    ld hl, (_cur_chan_ptr)
+    ld a, (_current_channel_idx)
+    or a
+    jr nz, sbf_name_ready
+    ld a, (_network_name)
+    or a
+    jr z, sbf_name_ready
+    ld hl, _network_name
+sbf_name_ready:
+    push hl                    ; channel pointer at IX-4
+    push bc
+    call _st_strlen
+    pop bc
+    ld a, (ix+4)
+    sub (ix+2)
+    inc a
+    ld d, a                    ; available content width + 1
+    ld a, l
+    add a, c
+    add a, e
+    cp d
+    jr c, sbf_lengths_ready
+    ld c, 0                    ; drop modes first, then network
+    ld a, l
+    add a, e
+    cp d
+    jr c, sbf_lengths_ready
+    ld e, 0
+sbf_lengths_ready:
+    ld (ix+0), c
+    ld (ix+1), e
+    ld a, c
+    add a, e
+    ld e, a
+    ld d, 0
+    ld l, (ix+4)
+    ld h, (ix+5)
+    or a
+    sbc hl, de
+    ld b, h
+    ld c, l                    ; channel limit reserves accepted suffixes
+    ld l, (ix+2)
+    ld h, (ix+3)
+    pop de                     ; channel pointer
+    call sba_loop
+    ld c, (ix+4)
+    ld b, (ix+5)
+    ld a, (ix+0)
+    or a
+    jr z, sbf_append_net
+    ld (hl), '('
+    inc hl
+    push hl
+    ld hl, (_cur_chan_ptr)
+    ld de, 22           ; ChannelInfo.mode
+    add hl, de
+    ex de, hl
+    pop hl
+    call sba_loop
+    ld (hl), ')'
+    inc hl
+sbf_append_net:
+    pop de
+    ld a, (ix+1)
+    or a
+    jr z, sbf_done
+    ld (hl), '@'
+    inc hl
+    call sba_loop
+sbf_done:
+    pop bc
+    pop bc
+    pop bc
+    pop ix
     ret
+
+; Return the network label used by the channel suffix and server status.
+PUBLIC _sb_network_short
+_sb_network_short:
+    ld hl, _network_name
+    ld a, (hl)
+    or a
+    ret nz
+    ld hl, _irc_server
+    ld a, (hl)
+    or a
+    jp nz, _extract_network_short
+    ld hl, 0
+    ret
+
+; Build columns 0..53 plus NUL in caller-owned stack storage; no BSS.
+; HL=dst (fastcall), IX/IY preserved. IX holds dst throughout C helper calls.
+_sb_build_status:
+    push ix
+    push hl
+    pop ix
+    ld (hl), '['
+    inc hl
+    ld de, _irc_nick
+    ld a, (de)
+    or a
+    jr z, sbs_no_nick
+    ld a, 11
+    call sbs_limit_append
+    ld a, (_user_mode)
+    or a
+    jr z, sbs_nick_done
+    ld (hl), '('
+    inc hl
+    ld de, _user_mode
+    ld a, 15
+    call sbs_limit_append
+    ld (hl), ')'
+    inc hl
+    jr sbs_nick_done
+sbs_no_nick:
+    ld de, sbs_no_nick_text
+    ld a, 10
+    call sbs_limit_append
+sbs_nick_done:
+    ld (hl), ']'
+    inc hl
+    ld (hl), ' '
+    inc hl
+    ld (hl), '['
+    inc hl
+
+    push hl                    ; cursor while computing optional user-count width
+    ld hl, (_cur_chan_ptr)
+    ld a, (hl)                 ; irc_channel aliases cur_chan_ptr->name
+    or a
+    jr z, sbs_no_users
+    ld de, 28
+    add hl, de
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    inc hl
+    bit 1, (hl)                ; CH_FLAG_QUERY
+    jr nz, sbs_no_users
+    ld a, d
+    or e
+    jr z, sbs_no_users
+    push de
+    ld hl, $5BE7               ; fmt_buf: shared 8-byte numeric scratch
+    push hl
+    call _u16_to_dec
+    ld a, l
+    sub $E7
+    add a, 3                   ; " [" + digits + "]"
+    jr sbs_users_ready
+sbs_no_users:
+    xor a
+sbs_users_ready:
+    pop hl
+    push af                    ; user-count width lives below all helper arguments
+    ld c, a
+    ld a, 52
+    sub c
+    call sbs_limit             ; BC=central_limit
+    push hl
+    push bc
+    call _has_other_mention
+    ld a, l
+    pop bc
+    pop hl
+    or a
+    jr z, sbs_activity
+    ld a, (_time_second)
+    and 1
+    ld a, '!'
+    jr z, sbs_marker
+    ld a, ' '
+    jr sbs_marker
+sbs_activity:
+    ld a, (_other_channel_activity)
+    or a
+    jr z, sbs_slots
+    ld a, '*'
+sbs_marker:
+    ld (hl), a
+    inc hl
+sbs_slots:
+    ld a, (_channel_count)
+    cp 2
+    jr c, sbs_content
+    ld a, (_current_channel_idx)
+    add a, '0'                 ; MAX_CHANNELS=10: both slot counters fit one digit
+    ld (hl), a
+    inc hl
+    ld (hl), '/'
+    inc hl
+    ld a, (_channel_count)
+    add a, '0'-1
+    ld (hl), a
+    inc hl
+    ld (hl), ':'
+    inc hl
+sbs_content:
+    dec bc                     ; reserve closing bracket
+    call sbs_before_limit
+    jr nc, sbs_close
+    ld a, (_current_channel_idx)
+    or a
+    jr nz, sbs_channel
+    push hl
+    push bc
+    ld hl, _S_SERVER
+    push hl
+    ld hl, _channels
+    push hl
+    call _st_stricmp
+    ld a, h
+    or l
+    pop bc
+    pop hl
+    jr nz, sbs_channel
+    ld a, 1
+    jr sbs_status
+sbs_channel:
+    ld de, (_cur_chan_ptr)
+    ld a, (de)
+    or a
+    jr z, sbs_empty_channel
+    push hl
+    ld hl, 30
+    add hl, de
+    ld d, (hl)                 ; D = cur_flags
+    pop hl
+    ld a, (_current_channel_idx)
+    or a
+    jr z, sbs_format_channel
+    bit 1, d
+    jr z, sbs_format_channel
+    ld (hl), '@'
+    inc hl
+sbs_format_channel:
+    push bc                    ; preserve content limit across C callee
+    ld e, d
+    inc bc                     ; include closing bracket
+    call sb_format_regs
+    pop bc
+    jr sbs_close
+sbs_empty_channel:
+    ld a, (_current_channel_idx)
+    or a
+    jr z, sbs_status           ; A=0: prefer network/short hostname
+    ld (hl), '#'
+    inc hl
+    call sbs_before_limit
+    jr nc, sbs_close
+    ld (hl), '?'
+    inc hl
+    jr sbs_close
+sbs_status:
+    push hl
+    push bc
+    ld l, a
+    call _sb_pick_status
+    ex de, hl
+    pop bc
+    pop hl
+    call sba_loop
+sbs_close:
+    inc bc
+    call sbs_before_limit
+    jr nc, sbs_count
+    ld (hl), ']'
+    inc hl
+sbs_count:
+    pop af
+    or a
+    jr z, sbs_pad
+    ld (hl), ' '
+    inc hl
+    ld (hl), '['
+    inc hl
+    ld de, $5BE7
+    ld a, 51
+    call sbs_limit_append
+    ld (hl), ']'
+    inc hl
+sbs_pad:
+    ; Cursor is at most column 52. A byte subtraction handles a page crossing.
+    push ix
+    pop bc
+    ld a, c
+    add a, 54
+    sub l
+    ld b, a
+sbs_pad_loop:
+    ld (hl), ' '
+    inc hl
+    djnz sbs_pad_loop
+    ld (hl), 0
+    pop ix
+    ret
+
+; BC=buffer+A then append from DE; preserves IX.
+sbs_limit_append:
+    call sbs_limit
+    jp sba_loop
+
+; BC=buffer+A; preserve cursor HL and source DE, including page crossings.
+sbs_limit:
+    push hl
+    push ix
+    pop hl
+    ld c, a
+    ld b, 0
+    add hl, bc
+    ld b, h
+    ld c, l
+    pop hl
+    ret
+sbs_before_limit:
+    ld a, l
+    sub c
+    ld a, h
+    sbc a, b
+    ret
+sbs_no_nick_text:
+    defm "no-nick", 0
 
 ; void puts_u8_nolz(uint8_t v) __z88dk_fastcall
 ; Prints uint8 without leading zero. L = value.
@@ -713,28 +1072,37 @@ pu8_skip_tens:
 
 ; uint8_t has_other_mention(void)
 ; Scan ChannelInfo[10] flags, skipping current_channel_idx.
+; The CPU tests patch its first four bytes with LD HL,0 / RET, so the shared
+; scan entry stays beyond them.
 EXTERN _channels
 _has_other_mention:
+    ld b, 10                    ; MAX_CHANNELS
     ld a, (_current_channel_idx)
+    ; fall through
+
+; A = slot to skip, B = slots to scan (> 0). ofs_mask holds the flag bits that
+; must all be set: CH_FLAG_ACTIVE | CH_FLAG_MENTION, unless a caller patches it
+; and restores it before returning. Returns L = 1 on a match, else 0.
+other_flags_scan:
     ld c, a                     ; C counts down to the slot to skip
     ld hl, _channels + 30       ; flags field, ChannelInfo stride is 32
     ld de, 32
-    ld b, 10                    ; MAX_CHANNELS
-homm_loop:
+ofs_loop:
     ld a, c
     or a
-    jr z, homm_next
+    jr z, ofs_next
     ld a, (hl)
-    and 0x09                    ; CH_FLAG_ACTIVE | CH_FLAG_MENTION
-    cp 0x09
-    jr z, homm_yes
-homm_next:
+    cpl                         ; zero after the mask only when all bits are set
+ofs_mask:
+    and 0x09
+    jr z, ofs_yes
+ofs_next:
     dec c
     add hl, de
-    djnz homm_loop
-    ld l, 0
+    djnz ofs_loop
+    ld l, b                     ; B = 0
     ret
-homm_yes:
+ofs_yes:
     ld l, 1
     ret
 
@@ -748,12 +1116,7 @@ homm_yes:
 PUBLIC _count_sync_tick
 EXTERN _connection_state
 EXTERN _line_len
-EXTERN _pagination_active
-EXTERN _names_pending
-EXTERN _buffer_pressure
 EXTERN _count_sync_enabled
-EXTERN _count_sync_idle_frames
-EXTERN _count_sync_quits
 EXTERN _irc_send_cmd1
 _count_sync_tick:
     ld a, (_count_sync_enabled)
@@ -856,12 +1219,9 @@ cst_have_threshold:
     ld (_count_sync_quits), a
     inc hl                      ; HL was at user_count MSB, now flags
     res 5, (hl)                 ; clear CH_FLAG_COUNT_DIRTY
-    ld hl, (_cur_chan_ptr)      ; channel name is at offset 0
-    push hl
-    ld hl, cst_list_cmd
-    push hl
-    call _irc_send_cmd1
-    ret
+    ld bc, (_cur_chan_ptr)      ; channel name is at offset 0
+    ld de, cst_list_cmd
+    jp irc_send_cmd1_de_bc
 cst_reset_idle:
     xor a
     ld (_count_sync_idle_frames), a
@@ -884,9 +1244,6 @@ ENDIF
 IFDEF SPECTALK_SPECTRANEXT
 EXTERN _spxn_rom_held
 EXTERN _spxn_overlay_page
-DEFC SPXN_PAGEIN     = $3FF9
-DEFC SPXN_PAGEOUT    = $007C
-DEFC SPXN_SET_PAGE_B = $3E36
 ENDIF
 IFNDEF SPECTALK_SPECTRANEXT
 IFNDEF SPECTALK_NEXT
@@ -901,12 +1258,7 @@ IFDEF SPECTALK_NEXT
     jr z, frame_wait_plain
     di
     call _next_overlay_suspend
-    push iy
-    ld iy, 0x5C3A
-    ei
-    halt
-    di
-    pop iy
+    call frame_wait_plain
     call _next_overlay_restore
     ret
 ENDIF
@@ -949,6 +1301,10 @@ IFDEF SPECTALK_SPECTRANEXT
     jp _net_pump_rx
 ELSE
 IFDEF SPECTALK_NEXT
+    ; ABOUT reads UART directly into rx_line between animation calls.
+    ld a, (_overlay_mode)
+    cp 2                 ; OVERLAY_ABOUT (C contract)
+    jp z, _frame_wait
     ; Keep mapped overlays on their existing ROM suspend/restore path.
     ld a, (_next_overlay_active)
     or a
@@ -1009,8 +1365,8 @@ defc _input_cache_char = 0x5B00  ; 128 bytes (INPUT_LINES * SCREEN_COLS)
 PUBLIC _line_buffer
 PUBLIC _temp_input
 
-defc _line_buffer      = 0x5CB6  ; 128 bytes (LINE_BUFFER_SIZE)
-defc _temp_input       = 0x5D36  ; 128 bytes (LINE_BUFFER_SIZE)
+defc _line_buffer      = MM_LINE_BUFFER  ; 128 bytes (LINE_BUFFER_SIZE)
+defc _temp_input       = MM_TEMP_INPUT  ; 128 bytes (LINE_BUFFER_SIZE)
 
 ; UDG AREA (0xFF58 - 0xFFF1: 154 bytes, unused ? program uses custom 64-col font)
 PUBLIC _friend_nicks
@@ -1021,3 +1377,124 @@ defc _friend_nicks          = 0xFF58  ;  90 bytes (MAX_FRIENDS * IRC_NICK_SIZE)
 defc _away_message          = 0xFFB2  ;  32 bytes
 defc _names_target_channel  = 0xFFD2  ;  32 bytes (NAMES_TARGET_CHANNEL_SIZE)
 
+; _irc_check_friends_online advances L only: keep the friend slots in one page.
+IF (_friend_nicks & 0xFF) + (_away_message - _friend_nicks) > 0x100
+    defb 1 / 0
+ENDIF
+
+
+; -----------------------------------------------------------------------------
+; HL=name (fastcall), L=ink; AF/BC/DE/HL clobbered, IX/IY and SP preserved.
+; Keep the cleaned-name hash independent of the nickname colour hash above.
+PUBLIC _channel_context_ink
+_channel_context_ink:
+    ld a, (_current_channel_idx)
+    or a
+    ld a, (_theme_attrs + 9)
+    jr z, cci_attr
+    ld a, (_nick_color_mode)
+    or a
+    ld a, (_theme_attrs + TA_MSG_CHAN)
+    jr z, cci_attr
+    ld bc, 0
+cci_loop:
+    ld a, (hl)
+    inc hl
+    or a
+    jr z, cci_lookup
+    cp 33
+    jr c, cci_loop
+    cp '@'
+    jr z, cci_loop
+    or $20
+    ld d, a
+    rrca
+    rrca
+    rrca
+    xor d
+    and 7
+    add a, c
+cci_mod6:
+    sub 6
+    jr nc, cci_mod6
+    add a, 6
+    ld c, a
+    jr cci_loop
+cci_lookup:
+    ld hl, cci_inks
+    add hl, bc
+    ld l, (hl)
+    ret
+cci_attr:
+    and 7
+    ld l, a
+    ret
+cci_inks:
+    defb 2, 5, 6, 4, 3, 7
+
+
+PUBLIC _refresh_other_channel_activity
+EXTERN _other_channel_activity
+_refresh_other_channel_activity:
+    ld a, (_channel_count)
+    ld b, a
+    xor a
+    ld (_other_channel_activity), a
+    or b
+    ret z
+    ld a, 5             ; CH_FLAG_ACTIVE|CH_FLAG_UNREAD
+    ld (ofs_mask + 1), a
+    ld a, (_current_channel_idx)
+    call other_flags_scan
+    ld a, 0x09          ; restore has_other_mention's mask
+    ld (ofs_mask + 1), a
+    ld a, l
+    ld (_other_channel_activity), a
+    ret
+
+PUBLIC _switcher_rebuild_map
+EXTERN _sw_sel, _sw_count
+_switcher_rebuild_map:
+    ld a, (_sw_count)
+    or a
+    ld a, (_current_channel_idx)
+    jr z, srm_old_slot
+    ld a, (_sw_sel)
+    ld l, a
+    ld h, 0
+    ld de, _search_pattern
+    add hl, de
+    ld a, (hl)
+srm_old_slot:
+    ld c, a
+    xor a
+    ld (_sw_sel), a
+    ld b, a
+    ld de, _search_pattern
+    ld hl, _channels + 30
+srm_loop:
+    bit 0, (hl)
+    jr z, srm_next
+    ld a, b
+    cp c
+    jr nz, srm_add
+    ld a, e
+    sub _search_pattern & 255
+    ld (_sw_sel), a
+srm_add:
+    ld a, b
+    ld (de), a
+    inc de
+srm_next:
+    push de
+    ld de, 32
+    add hl, de
+    pop de
+    inc b
+    ld a, b
+    cp 10
+    jr c, srm_loop
+    ld a, e
+    sub _search_pattern & 255
+    ld (_sw_count), a
+    ret

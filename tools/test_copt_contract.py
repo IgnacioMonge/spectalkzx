@@ -43,12 +43,35 @@ def verify_rule_file() -> None:
         raise AssertionError("custom COPT probe did not fire OPT-COPT-1")
 
 
+def verify_tail_jumps() -> None:
+    # Conditional jumps and labels must keep their reachable fall-through jump.
+    cases = (
+        ("\tjp\t_foo\n\tjp\t_bar\n", "\tjp\t_foo\n"),
+        ("\tjp\t_foo\n\tjp\tl_bar_001\n", "\tjp\t_foo\n"),
+        ("\tjp\tZ,_foo\n\tjp\t_bar\n", None),
+        ("\tjp\tNZ,_foo\n\tjp\tl_bar_001\n", None),
+        ("\tjp\t_foo\nentry:\n\tjp\t_bar\n", None),
+        ("\tjp\t_foo\n\tld\ta,1\n\tjp\t_bar\n", None),
+    )
+    cases += (("\tjp\t_foo\n\tjr\tl_bar\n", "\tjp\t_foo\n"),)
+    for condition in ("z", "NZ", "c", "nc", "po", "pe", "p", "m"):
+        cases += ((f"\tjp\t{condition},_foo\n\tjr\tl_bar\n", None),
+                  (f"\tjp\t{condition}, _foo\n\tjr\tl_bar\n", None))
+    for barrier in ("entry:", "SECTION code_compiler", "SECTION rodata_compiler", "defb 0"):
+        cases += ((f"\tjp\t_foo\n{barrier}\n\tjr\tl_bar\n", None),)
+    for code, expected in cases:
+        result = subprocess.run(["z88dk-copt", "-mz80", str(RULES)],
+                                input=code, text=True, capture_output=True, check=True)
+        assert result.stdout == (code if expected is None else expected), result.stdout
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--listing-dir", type=Path)
     args = parser.parse_args()
 
     verify_rule_file()
+    verify_tail_jumps()
 
     if args.listing_dir is None:
         print("custom COPT rule contract OK (listing not supplied)")

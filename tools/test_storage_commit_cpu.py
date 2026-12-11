@@ -29,6 +29,7 @@ ALT_MARK = 0x580D
 SOURCE_PRIMARY = 0x580E
 WRITE_CALLED = 0x580F
 IFF_ENABLED = 0x5810
+NEW_SIZE = 0x5811
 
 
 def overlay_entry(memory, folder, symbols, atlas_id, entry_id):
@@ -59,6 +60,8 @@ rst8:
     ld a,(hl)
     inc hl
     push hl
+    ld hl,fw_clobber
+    push hl
     cp $9A
     jp z,fw_open
     cp $9B
@@ -70,6 +73,11 @@ rst8:
     cp $B0
     jp z,fw_rename
     scf
+    ret
+
+fw_clobber:
+    ld ix,$DEAD
+    ld iy,$BEEF
     ret
 
 path_kind_ix:
@@ -151,6 +159,8 @@ open_new_ok:
     ld ($5801),a
     xor a
     ld ($5804),a
+    ld ($5811),a
+    ld ($5812),a
     inc a
     ret
 
@@ -167,6 +177,7 @@ fw_write:
     jr nz,write_full
     dec bc
 write_full:
+    ld ($5811),bc
     push ix
     pop hl
     ld a,(hl)
@@ -238,7 +249,7 @@ fw_rename:
     cp 2
     jr z,rename_new
     cp 3
-    jr z,rename_bak
+    jp z,rename_bak
     jp fw_fail
 rename_orig:
     ld a,b
@@ -269,6 +280,11 @@ rename_orig_selected:
     ld (hl),a
     ret
 rename_new:
+    ; esxDOS 0.8.9 rejects renaming an empty file (errno 19).
+    ld hl,($5811)
+    ld a,h
+    or l
+    jp z,fw_fail
     ld a,b
     cp 1
     jp nz,fw_fail
@@ -330,7 +346,7 @@ rename_bak_selected:
 """
 
 
-def run_writer(symbols, memory, folder, cpu, writer, fault, directory, deleting=False):
+def run_writer(symbols, memory, folder, cpu, writer, fault, directory, deleting=False, fields=()):
     sample = bytearray(memory)
     entry = overlay_entry(sample, folder, symbols, *writer)
     stub_ui(sample, symbols)
@@ -360,6 +376,8 @@ def run_writer(symbols, memory, folder, cpu, writer, fault, directory, deleting=
     string(sample, symbols["_irc_port"], "6667")
     string(sample, symbols["_irc_pass"], "secret")
     string(sample, symbols["_search_pattern"], "#retro")
+    for name, value in fields:
+        string(sample, symbols[name], value)
     enable_interrupts = bool(fault & 1)
     body = ("ei\nnop\n" if enable_interrupts else "di\n") + f"""call {entry}
 ld a,i
@@ -372,7 +390,8 @@ storage_iff_store:
 ld (${IFF_ENABLED:04X}),a"""
     result = execute(sample, body, FIRMWARE, directory, cpu, cycles=3000000)
     abi(result)
-    assert result[IFF_ENABLED] == enable_interrupts, ("IFF changed", fault)
+    # Native Next mainline runs DI: next_rtc_restore closes any esxDOS EI window.
+    assert result[IFF_ENABLED] == (enable_interrupts and not native_next), ("IFF changed", fault)
     if native_next:
         assert result[symbols["_next_overlay_active"]] == 1
         assert result[symbols["next_saved_mmu1"]] == 0xFF
@@ -410,7 +429,7 @@ def check_delete(symbols, memory, folder, cpu, directory):
         state = tuple(result[address] for address in
                       (ORIG_PRESENT, ALT_PRESENT, NEW_PRESENT, BAK_PRESENT,
                        ORIG_MARK, ALT_MARK, BAK_MARK))
-        if fault in (0, 2):
+        if fault == 0:
             assert state[:4] == (1, 0, 0, 0), (fault, state)
             assert state[4] == 0, (fault, state)
         elif fault == 7:
@@ -423,13 +442,39 @@ def check_delete(symbols, memory, folder, cpu, directory):
             assert state == (0, 1, 0, 1, ord("O"), ord("A"), ord("O")), (fault, state)
         else:
             assert state[:6] == (1, 1, 0, 0, ord("O"), ord("A")), (fault, state)
-        success = fault in (0, 2, 7, 8)
+        success = fault in (0, 7, 8)
         assert result[symbols["_overlay_slot"]] == success
         assert result[ERROR_SEEN] == (not success)
-        assert result[WRITE_CALLED] == 0
-        assert result[symbols["_bookmark_active_slot"]] == (0 if success else 1)
+        assert result[WRITE_CALLED] == (fault != 1)
+        if success:
+            assert result[NEW_SIZE:NEW_SIZE + 2] == b"\x01\0"
+        assert result[symbols["_bookmark_active_slot"]] == (0x80 if success else 1)  # explicit startup OFF; live session is preserved
         assert result[symbols["_config_dirty"]] == (1 if success else 0)
-    print("delete: empty staged tombstone, alternate cleanup and all faults OK")
+    print("delete: one-byte NUL tombstone, alternate cleanup and all faults OK")
+
+
+def check_empty_rows(symbols, memory, folder, cpu, directory):
+    from test_autologin_cpu import bookmark_reader
+
+    for record in (None, "", "\0", "irc.test|6667||#test|||0\n"):
+        sample = bytearray(memory)
+        sample[symbols["_bookmark_active_slot"]] = 0x80
+        sample[symbols["_overlay_rx_release"]] = 0xC9
+        entry = overlay_entry(sample, folder, symbols, 7, 2)
+        extra = bookmark_reader(sample, symbols, record)
+        for name, size in (("_clear_line", 2), ("_clear_zone", 3),
+                           ("_print_char64", 4), ("_print_str64", 5)):
+            address = 0x4400 + size * 16
+            jump(sample, symbols[name], address)
+            extra += ("    defs $%04X-$,0\n" % address
+                      + "    pop hl\n" + "    inc sp\n" * size + "    jp (hl)\n")
+        result = execute(sample, f"call {entry}", extra, directory, cpu)
+        occupied = bool(record and record[0] != "\0")
+        rows = result[symbols["_bookmark_rows"]:symbols["_bookmark_rows"] + 5]
+        assert all(bool(row & 0x80) == occupied for row in rows), (repr(record), rows)
+        assert result[symbols["_bookmark_active_slot"]] == 0x80
+        abi(result)
+    print("rows: missing, legacy empty and NUL tombstones stay empty; normal records remain occupied")
 
 
 def main():
@@ -446,6 +491,7 @@ def main():
         check_writer(symbols, memory, args.folder, cpu, "config", (3, 1), ord("s"), directory)
         check_writer(symbols, memory, args.folder, cpu, "bookmark", (2, 2), ord("i"), directory)
         check_delete(symbols, memory, args.folder, cpu, directory)
+        check_empty_rows(symbols, memory, args.folder, cpu, directory)
 
 
 if __name__ == "__main__":

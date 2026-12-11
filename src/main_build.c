@@ -32,6 +32,7 @@
 
 #include "irc_handlers.c"
 #include "user_cmds.c"
+#include "inbox.c"
 #ifdef SPECTALK_SPECTRANEXT
 #include "net_spectranext.c"
 #include "clock_spectranext.c"

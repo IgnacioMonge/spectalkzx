@@ -23,8 +23,11 @@ decoder. Each reconstructed frame contains 25 16x16 8-bit patterns (6400 bytes).
 Page 28 contains frame 47 as the initial buffer image and the shared 512-byte
 palette after its pixels. Page 30 starts with 48 three-byte (page,u16 offset)
 delta pointers, including the 47-to-0 wrap. Records never cross offset 6400,
-leaving the static-resource tails intact. Current resources occupy pages
-28..59 (16 NEX banks); the 48 delta streams total 133169 bytes.
+leaving the static-resource tails intact. At runtime the resources occupy pages
+28..59; the 48 delta streams total 133169 bytes. Since `09b68e3` the NEX stores
+each runtime page as a page-local ZX0 stream (`pack_earth_nex()` in
+`tools/next_earth.py`), and startup restores the exact image before the network
+starts. The ZX0 decoder licence is in [ZX0-LICENSE.txt](ZX0-LICENSE.txt).
 
 ABOUT copies the initial image into page 75, then each tick applies one delta
 there before uploading the alternate sprite pattern set. MMU0/MMU2, CPU speed,

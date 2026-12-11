@@ -109,8 +109,8 @@ def dispatch(symbols, memory, directory, cpu):
 
     for command, handler, expected in (("PING", "_h_ping", 1),
                                        ("PONG", "_h_pong", 1),
-                                       ("PRIVMSG", "_h_privmsg_notice", 0),
-                                       ("ERROR", "_h_error", 0),
+                                       ("PRIVMSG", "_h_privmsg_notice", 1),
+                                       ("ERROR", "_h_error", 1),
                                        ("UNKNOWN", "_h_default_cmd", 0)):
         sample = bytearray(memory)
         sample[symbols["_show_names_list"]] = 1
@@ -126,7 +126,7 @@ def dispatch(symbols, memory, directory, cpu):
     ret""", directory, cpu)
         assert result[0x4200] == expected, ("/names text gate", command)
         abi(result)
-    print("Text dispatcher: /names admits exact PING/PONG only")
+    print("Text dispatcher: /names dispatches known session commands, rejects unknowns")
 
 
 def disconnected_notification(symbols, memory, directory, cpu):

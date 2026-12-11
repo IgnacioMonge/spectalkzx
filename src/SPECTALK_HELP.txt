@@ -2,7 +2,8 @@
 !status	Connection status (!s)
 !init	Reset network backend (!i)
 !config	Show all settings (!cfg)
-!theme	Theme 1|2|3
+!theme	Theme 1|2|3|4
+!font	Font spectalk|bow
 !about	About SpecTalkZX
 !beep	Toggle sound
 !click	Toggle key click
@@ -19,8 +20,9 @@
 !autoconnect	Toggle auto-connect (!ac)
 !autojoin	Toggle saved channels
 !autoaway	Auto-away (min, 0=off; !aa)
-!tz	TZ -12..+12; rtc Classic only
+!tz	TZ -12..+12; rtc Classic/Next
 !friend	List/toggle friend nick
+!split	Split view (!sp, INV VIDEO); TRUE VIDEO: focus
 
 IRC commands
 /server	No args: show/reconnect; host[:port] /connect
@@ -50,3 +52,5 @@ IRC commands
 /kick	Kick: /kick nick [reason] (/k)
 /channels	List open windows (/w)
 /0-9	Switch to window 0-9; !0-9 also works
+
+!inbox	Saved mentions; envelope = unread

@@ -1,2 +1,4 @@
-Makefile text eol=lf
 src/spectalk_copt.rul text eol=lf
+vendor/uartzx/divmmc*.inc text eol=lf
+vendor/uartzx/LICENSE text eol=lf
+vendor/uartzx/next*.inc text eol=lf

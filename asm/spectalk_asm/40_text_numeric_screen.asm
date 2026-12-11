@@ -70,6 +70,7 @@ stricmp_equal:
 ; Output: A = lowercase character (incluyendo []\^ -> {}|~)
 ; Preserva: BC, DE, HL
 ; -----------------------------------------------------------------------------
+PUBLIC irc_tolower
 irc_tolower:
     ; RFC 1459: A-Z (65-90) y [\]^ (91-94) son contiguos ? rango 65-94
     cp 'A'
@@ -97,38 +98,39 @@ _st_stristr:
     ld a, (de)
     or a
     ret z                   ; needle vac?o -> return hay
-    
+
+    call irc_tolower
+    ld c, a                 ; Fold the first needle byte once per search.
+
 sstr_outer:
     ld a, (hl)
     or a
-    jr z, sstr_fail         ; Fin de hay sin match
-    
-    push hl                 ; Guardar inicio actual
-    push de                 ; Guardar inicio de needle
-    
+    jr z, sstr_fail
+    call irc_tolower
+    cp c
+    jr z, sstr_candidate
+    inc hl
+    jr sstr_outer
+
+sstr_candidate:
+    push hl
+    push de
+    inc hl
+    inc de
 sstr_inner:
     ld a, (de)
     or a
-    jr z, sstr_found        ; Fin de needle -> match!
-    
-    ld c, a                 ; C = char de needle
-    ld a, (hl)
-
-    ; Normalizar via RFC 1459 (audit W08: was ASCII-only)
+    jr z, sstr_found
     call irc_tolower
     ld b, a
-
-    ld a, c
+    ld a, (hl)
     call irc_tolower
-    
     cp b
-    jr nz, sstr_next_pos    ; No coinciden
-    
-    ; Coinciden, avanzar
+    jr nz, sstr_next_pos
     inc hl
     inc de
     jr sstr_inner
-    
+
 sstr_next_pos:
     pop de                  ; Restaurar needle
     pop hl                  ; Restaurar hay
@@ -310,14 +312,12 @@ _reapply_screen_attributes:
     ; 2. Banner row 0 (0x5800 - 32 bytes) BRIGHT 1
     ; P2: HL reuse: helper returns next byte (0x5820)
     ld a, (_theme_attrs + TA_BANNER)
-    or 0x40
+    call banner_top_attr
     ld hl, 0x5800
-    ld bc, 32
-    call _fast_fill_attr
+    call fast_fill_32
     ; 3. Banner row 1: HL already at 0x5820 after helper
-    xor 0x40
-    ld bc, 32
-    call _fast_fill_attr
+    and 0xBF
+    call fast_fill_32
 
     ; 4. Rows 2-20: sep_top + chat + sep_bot ? contiguous, same attr
     ; P1: 0x5840..0x5AA0 = 608 bytes, all MAIN_BG
@@ -326,9 +326,8 @@ _reapply_screen_attributes:
     call _fast_fill_attr
 
     ; 5. Barra Estado (0x5AA0)
-    ld bc, 32
     ld a, (_theme_attrs + TA_STATUS)
-    call _fast_fill_attr
+    call fast_fill_32
 
     ; 6. Input (0x5AC0)
     ld bc, 64
@@ -338,6 +337,12 @@ _reapply_screen_attributes:
     ; 8. AVISAR A TODOS LOS SISTEMAS DE REPINTADO
     ld hl, _force_status_redraw   ; Avisa al renderizador interno
     ld (hl), 1
+    ; Split view: the sweep took row 3's header colour; idle_poll redraws the
+    ; headers and the input line (pane_req bit 0).
+    ld a, (_pane_split)
+    ld hl, _pane_req
+    or (hl)
+    ld (hl), a
     jp _set_sbd                  ; Avisa al bucle Main de C <--- CR?TICO
 
 ; -----------------------------------------------------------------------------
@@ -345,7 +350,15 @@ _reapply_screen_attributes:
 ; Rellena BC bytes en (HL) con el valor A.
 ; P3: Simplified ? all callers pass BC >= 32, so BC==0 checks are dead code.
 ; Returns: HL = byte after the filled range.
+; fast_fill_32 keeps that contract with BC = 32 (one screen row).
 ; -----------------------------------------------------------------------------
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+PUBLIC fast_fill_32
+ENDIF
+ENDIF
+fast_fill_32:
+    ld bc, 32
 _fast_fill_attr:
     ld (hl), a              ; Write first byte
     ld d, h
@@ -398,7 +411,7 @@ _overlay_header:
     call _clear_main
 
     ld a, (_theme_attrs + TA_BANNER)
-    or 0x40
+    call banner_top_attr
     ld h, a
     ld l, 3                 ; MAIN_START
     push hl
@@ -422,13 +435,11 @@ _overlay_header:
 
     ld hl, 0x40A0            ; SCREEN_ROW_ADDR(5)
     ld a, 0xFF
-    ld bc, 32
-    call _fast_fill_attr
+    call fast_fill_32
 
     ld hl, 0x58A0            ; ATTR row 5
     ld a, (_theme_attrs + TA_MSG_TOPIC)
-    ld bc, 32
-    call _fast_fill_attr
+    call fast_fill_32
 
     ld hl, 6                 ; MAIN_START + 3
     ret
@@ -439,31 +450,13 @@ _overlay_header:
 ; Keeps the C contract: newline first if main_col > 0, draw scanline 3 of
 ; main_line plus 32 attrs with current_attr, then newline again.
 ; =============================================================================
-_main_hline:
-    ld a, (_main_col)
-    or a
-    call nz, _main_newline
-
-    ld a, (_main_col)
-    cp 64
-    ret z                       ; pagination cancelled the initial newline
-
-    ld a, (_main_line)
-    call _compute_screen_base
-    inc h
-    inc h
-    inc h                       ; scanline 3
-    ld a, 0xFF
-    ld bc, 32
-    call _fast_fill_attr
-
-    ld a, (_main_line)
-    call _compute_attr_base
-    ld a, (_current_attr)
-    ld bc, 32
-    call _fast_fill_attr
-
-    jp _main_newline
+IFDEF SPECTALK_NEXT
+INCLUDE "spectalk_asm/main_hline.asm"
+ELSE
+IFDEF SPECTALK_SPECTRANEXT
+INCLUDE "spectalk_asm/main_hline.asm"
+ENDIF
+ENDIF
 
 
 ; =============================================================================
@@ -483,6 +476,9 @@ EXTERN _next_uart_status
 ; The error path can invalidate global ring indices while this drain caches
 ; them in the alternate bank. Reload only on that path; AF is preserved.
 drain_next_status:
+    exx
+    ld (_rb_head), hl        ; publish this drain's bytes before appending a gap
+    exx
     call _next_uart_status
     bit 6, a
     ret z
@@ -504,11 +500,19 @@ DEFC _uart_drain_to_buffer = _net_pump_rx
 ELSE
 _uart_drain_to_buffer:
 IFNDEF SPECTALK_NEXT
+EXTERN _pending_theme
+    ld a, (_pending_theme)
+    rlca
+    ret c
 EXTERN _overlay_exec_active
     ld a, (_overlay_exec_active)
     or a
     ret nz
 ENDIF
+    ; ABOUT owns RX directly, including while Inbox calls an overlay on Next.
+    ld a, (_overlay_mode)
+    cp 2
+    ret z
     ld a, (_uart_drain_limit)
     or a
     jr nz, drain_set_limit
@@ -640,7 +644,7 @@ IFDEF SPECTALK_NEXT
     ; zxnDMA memory-to-memory, both ports incrementing, 2-cycle timing,
     ; stop at end of block. Reloaded on each scroll in case the OS used it.
     ld bc, ZXN_DMA_PORT
-    ld a, 0x83              ; WR6 DISABLE
+    ld a, 0xC3              ; WR6 RESET
     out (c), a
     ld a, 0x54              ; WR1 port A memory, increment, timing follows
     out (c), a
@@ -656,7 +660,23 @@ ENDIF
     di
     ld iy, 0x5C3A
     ld ixl, 7
+    ; A paged overlay may be printing: the Spectranext cartridge then covers
+    ; the IM1 vector, and both paged targets run overlays under DI.
+IFDEF SPECTALK_SPECTRANEXT
+    ld a, (_spxn_rom_held)
+    or a
+    jr nz, smz_no_ei
+ENDIF
+IFDEF SPECTALK_NEXT
+    ld a, (_next_overlay_active)
+    or a
+    jr nz, smz_no_ei
+ENDIF
     ei
+smz_no_ei:
+    ld a, (_pane_split)
+    or a
+    jp nz, scroll_pane
 
 smz_scanline_loop:
     ; Rows 4-7 -> 3-6: 128 bytes
@@ -709,21 +729,18 @@ smz_scanline_loop:
     ; Clear bitmap row 19: $5060,$5160,...,$5760.
     xor a
     ld hl, 0x5060
-    ld ixl, 8
 smz_clear19_px:
-    ld bc, 32
-    call _fast_fill_attr
+    call fast_fill_32
     inc h
     ld l, 0x60
-    dec ixl
-    jr nz, smz_clear19_px
+    bit 3, h                ; $50..$57 cleared; stop at $58.
+    jr z, smz_clear19_px
 
-    ; Clear attribute row 19: $5A60-$5A7F.
+    ; The new empty row uses the chat background, not the preceding message highlight.
     ld hl, 0x5A60
-    ld a, (_current_attr)
-    ld bc, 32
+    ld a, (_theme_attrs + 5)
     di
-    jp _fast_fill_attr
+    jp fast_fill_32
 
 ; A=source page, IXL=scanline. Copies 32 bytes to the preceding third.
 smz_cross_block:
@@ -819,6 +836,20 @@ _main_newline:
     ld (hl), 0
 mn_ctx_keep:
 
+    ; Split view, left pane: leaving a row re-asserts attribute cell 15 (the
+    ; divider column) to the chat background, whatever column 30 printed.
+    ld a, (_pane_w)
+    cp 31
+    jr nz, mn_divider_ok
+    ld a, (_main_line)
+    call _compute_attr_base
+    ld a, l
+    or 15
+    ld l, a
+    ld a, (_theme_attrs + TA_MAIN_BG)
+    ld (hl), a
+mn_divider_ok:
+
     ; if (pagination_active)
     ld a, (_pagination_active)
     or a
@@ -828,10 +859,12 @@ mn_ctx_keep:
     ld hl, _pagination_lines
     inc (hl)
 
-    ; if (pagination_lines >= MAIN_LINES-1)  (17-1 = 16)
-    ld a, (hl)
-    cp 16
-    jr c, mn_inc_line
+    ; if (pagination_lines >= MAIN_LINES-1)  (17-1 = 16; 15 in a pane)
+    ld a, (_pane_split)     ; 0 or 1
+    cpl
+    add a, 16               ; the last count that continues: 15, or 14
+    cp (hl)
+    jr nc, mn_inc_line
 
     ; if (pagination_pause()) return;
     push iy
@@ -859,7 +892,7 @@ mn_inc_line_do:
     ld (_main_line), a
 
 mn_indent:
-    ; if (wrap_indent > 0) clear the fixed 6-column timestamp/wrap indent.
+    ; if (wrap_indent > 0) clear the timestamp/wrap indent.
     ld a, (_wrap_indent)
     or a
     call nz, _main_clear_indent6
@@ -869,41 +902,371 @@ mn_ret:
     pop ix
     ret
 
-; Clear the fixed 6-column main-text indent (3 physical bytes) on _main_line,
-; set main_col/g_ps64 state to column 6, and prewarm the row cache.
+; Clear wrap_indent columns (6 full-width, 3 in a pane) on _main_line,
+; preserving the next glyph nibble; set the cursor and prewarm the row cache.
 _main_clear_indent6:
     ld a, (_main_line)
-    call _compute_screen_base
-    xor a
+    call pane_row_addr
+    ld a, (_wrap_indent)        ; 6, or the 3-column gutter in a pane
+    rrca
+    ld d, a                     ; full bytes; bit 7 marks the final half-byte
     ld b, 8
     ld c, l
 mci6_scan:
+    ld e, d
+    res 7, e
+    xor a
+mci6_byte:
     ld (hl), a
     inc l
+    dec e
+    jr nz, mci6_byte
+    bit 7, d
+    jr z, mci6_next
+    ld a, (hl)
+    and 0x0F                   ; column 3 belongs to the message
     ld (hl), a
-    inc l
-    ld (hl), a
+mci6_next:
     ld l, c
     inc h
     djnz mci6_scan
 
     ld a, (_main_line)
-    call _compute_attr_base
+    call pane_attr_addr
+    ld a, (_wrap_indent)
+    inc a
+    srl a                      ; include the partially cleared attribute cell
+    ld b, a
     ld a, (_current_attr)
+mci6_attr:
     ld (hl), a
     inc l
-    ld (hl), a
-    inc l
-    ld (hl), a
+    djnz mci6_attr
 
-    ld a, 6
+    ld a, (_wrap_indent)
     ld (_main_col), a
+    ld hl, _pane_x0
+    add a, (hl)
     ld (_g_ps64_col), a
     ld a, (_main_line)
     ld (_g_ps64_y), a
     ld a, (_current_attr)
     ld (_g_ps64_attr), a
     jp p64_get_scr_base
+
+; Split view: scroll the pane at pane_x0, rows 5-19 -> 4-18, 16 bytes per
+; scanline and 16 attribute cells, then clear its row 19. Same IY/interrupt
+; contract as the full-width scroll; returns with DI.
+scroll_pane:
+    ; Row 3 scanline 7 holds the top line of a 9-px stamp on row 4: it
+    ; takes row 4's scanline 7 when the gutter cell above it is otherwise
+    ; blank (the top line of row 5's stamp), else it is cleared.
+    ld a, 4
+    call pane_row_addr      ; HL = row 4 gutter byte, scanline 0
+    ld b, 7
+    xor a
+sp_gutter:
+    or (hl)
+    inc h
+    djnz sp_gutter
+    ld c, (hl)              ; scanline 7
+    or a
+    jr z, sp_top
+    ld c, b                 ; row 4 has its own stamp or text: B = 0
+sp_top:
+    ld a, l
+    sub 32
+    ld l, a                 ; row 3, scanline 7
+    ld (hl), c
+    ld a, 4
+    call pane_row_addr      ; HL = row 4
+    ex de, hl               ; DE = destination row
+    ld a, 5                 ; A = source row
+sp_row:
+    push af
+    call pane_row_addr      ; HL = source row
+    push hl                 ; source row becomes next destination
+IFDEF SPECTALK_NEXT
+    ld ixl, 8
+sp_line:
+    push hl
+    push de
+    ld bc, 16
+    call smz_copy16n
+    pop de
+    pop hl
+    inc h
+    inc d
+    dec ixl
+    jr nz, sp_line
+ELSE
+    ; Zigzag: even scanlines copy rightwards and odd ones leftwards, so no
+    ; pointer is saved per scanline. BC and the LDI/LDD flags are dead.
+    ; The turns use 16-bit steps: a pane ends at byte 15 or 31 and starts at
+    ; byte 0 or 16, so on row bases $E0 and $00 the copy has crossed a page.
+    ld a, 4
+sp_line:
+    REPT 16
+        ldi
+    ENDR
+    dec hl
+    dec de
+    inc h
+    inc d
+    REPT 16
+        ldd
+    ENDR
+    inc hl
+    inc de
+    inc h
+    inc d
+    dec a
+    jr nz, sp_line
+ENDIF
+    pop de                  ; next destination = previous source
+    pop af
+    inc a
+    cp 20
+    jr c, sp_row
+
+    ld hl, 0x5880           ; row 4 attributes
+    call pane_add_x0
+    ex de, hl
+    ld hl, 32
+    add hl, de
+    ld ixl, 15
+IFNDEF SPECTALK_NEXT
+    ld bc, 16
+sp_attr:
+    call smz_copy16n        ; advances HL/DE by 16 and leaves BC=0
+    ld c, 16
+    add hl, bc
+    ex de, hl
+    add hl, bc
+    ex de, hl
+    dec ixl
+    jr nz, sp_attr
+ELSE
+sp_attr:
+    push hl
+    push de
+    ld bc, 16
+    call smz_copy16n
+    pop de
+    pop hl
+    ld bc, 32
+    add hl, bc
+    ex de, hl
+    add hl, bc
+    ex de, hl
+    dec ixl
+    jr nz, sp_attr
+ENDIF
+    ld a, 19
+    call pane_clear_row
+    di
+    ret
+
+; A = row: clear the pane's cells on that row to the chat background. The
+; left pane (pane_w 31) keeps the divider (x=125) in byte 15.
+; Clobbers AF, BC, DE, HL.
+SPLIT_DIVIDER EQU 0x04
+pane_clear_row:
+    push af
+    call pane_row_addr
+    xor a
+    ld d, a
+    ld a, (_pane_w)
+    cp 31
+    jr nz, pcr_div_ok
+    ld d, SPLIT_DIVIDER
+pcr_div_ok:
+    ld c, 8
+pcr_line:
+    push hl
+    ld b, 15
+    xor a
+pcr_byte:
+    ld (hl), a
+    inc l
+    djnz pcr_byte
+    ld (hl), d
+    pop hl
+    inc h
+    dec c
+    jr nz, pcr_line
+    pop af
+    call pane_attr_addr
+    ld a, (_theme_attrs + TA_MAIN_BG)
+    ld b, 16
+pcr_attr:
+    ld (hl), a
+    inc l
+    djnz pcr_attr
+    ret
+
+; void pagination_cancel_line(const char *msg) __z88dk_fastcall
+; Row 19 (MAIN_END): full-width fast path outside split view, or clear and
+; print within the focused pane in split view.
+PUBLIC _pagination_cancel_line
+_pagination_cancel_line:
+    ld a, (_pane_split)
+    or a
+    jr z, pcl_full
+    ld a, (_current_attr)
+    push af                     ; ATTR_ERROR for this row only, as in pcl_full
+    push hl
+    ld a, 19
+    call pane_clear_row
+    ld a, 19
+    ld (_main_line), a
+    xor a
+    ld (_main_col), a
+    call _set_attr_err
+    pop hl
+    call _main_puts
+    pop af
+    ld (_current_attr), a
+    ret
+pcl_full:
+    ex de, hl
+    ld a, (_theme_attrs + 15)   ; ATTR_ERROR for this row only: current_attr stays
+    ld c, a
+    ld a, 19
+    jp plf_regs
+
+; void pane_reset(void): clear the live pane (rows 4-19) and put its cursor
+; on row 4 with no indent; the next stamp is drawn whatever the minute.
+PUBLIC _pane_reset
+_pane_reset:
+    ld a, 3
+    call pane_row_addr
+    ld h, 0x47              ; row 3, scanline 7: no stamp top above row 4
+    ld (hl), 0
+    ld a, 4
+prs_row:
+    push af
+    call pane_clear_row
+    pop af
+    inc a
+    cp 20
+    jr c, prs_row
+    ld a, 4
+    ld (_main_line), a
+    xor a
+    ld (_main_col), a
+    ld (_wrap_indent), a
+    dec a
+    ld (_last_ts_hour), a
+    ld (_last_ts_minute), a
+    ret
+
+; void split_layout(void): the split screen with both panes empty and their
+; cursors on row 4, row 3 blank (split_row3); idle_poll then redraws the
+; headers (pane_req bit 0).
+; void split_row3(void): row 3 scanlines 0-6 blank and ATTR_MSG_TIME. The
+; divider starts on row 4, out of the header's colour. Scanline 7 stays as it
+; is: it may hold the top of a stamp on row 4.
+PUBLIC _split_layout
+PUBLIC _split_row3
+_split_layout:
+    call _pane_reset
+    call pane_swap
+    call _pane_reset
+    call pane_swap
+    ld hl, _pane_req
+    set 0, (hl)
+    ld hl, 0x4760           ; row 3, scanline 7: no stamp yet
+    xor a
+    call fast_fill_32
+_split_row3:
+    ld hl, 0x4060           ; row 3, scanline 0
+sl_line:
+    xor a
+    call fast_fill_32
+    ld l, 0x60
+    inc h
+    ld a, h
+    cp 0x47
+    jr c, sl_line
+    ld hl, 0x5860
+    ld a, (_theme_attrs + 12)   ; ATTR_MSG_TIME
+    jp fast_fill_32
+
+; void pane_switch(uint8_t idx) __z88dk_fastcall: switch_to_channel() in split
+; view. The window of the other pane moves the focus there; any other window
+; replaces the focused pane's, which starts empty. The focused pane's context
+; becomes live and idle_poll redraws the headers.
+PUBLIC _pane_switch
+_pane_switch:
+    ld c,l
+    ld a, (_pane_focus)
+    call split_slot_ptr
+    ld a,(de)
+    cp c
+    jr nz, psw_replace
+    ld hl,_pane_focus
+    ld a,1
+    xor (hl)
+    ld (hl),a
+    jr psw_done
+psw_replace:
+    push hl
+    push bc
+    call _pane_restore      ; the focused pane (the caller drained the wrap)
+    pop bc
+    pop hl
+    ld (hl),c
+    call _pane_reset
+psw_done:
+    call _pane_restore
+    ld hl, _pane_req
+    set 0, (hl)
+    ret
+
+; void pane_closed(uint8_t idx) __z88dk_fastcall: remove_channel() in split
+; view, after the slots moved up. A pane that showed idx is left empty ($FF)
+; for the resident refresh (pane_req bit 1); windows above idx move down a slot.
+PUBLIC _pane_closed
+_pane_closed:
+    ld c, l
+    ld hl, _pane_win
+    ld b, 2
+pcl_pane:
+    ld a, (hl)
+    cp c
+    jr c, pcl_next
+    jr nz, pcl_shift
+    ld (hl), 0xFF
+    ld a, (_pane_req)
+    or 2
+    ld (_pane_req), a
+    jr pcl_next
+pcl_shift:
+    inc a                   ; an empty pane ($FF) stays empty
+    jr z, pcl_next
+    dec (hl)
+pcl_next:
+    inc hl
+    djnz pcl_pane
+    ret
+
+; A = row -> HL = attribute address of the pane's first cell on that row.
+; Clobbers AF, DE.
+pane_attr_addr:
+    call _compute_attr_base
+    jr pane_add_x0
+
+; A = row -> HL = screen address of the pane's first byte on that row.
+pane_row_addr:
+    call _compute_screen_base
+; HL += pane_x0 / 2 (row bases are 32-aligned, so only L changes).
+pane_add_x0:
+    ld a, (_pane_x0)
+    rrca
+    add a, l
+    ld l, a
+    ret
 
 
 ; =============================================================================
@@ -997,75 +1360,23 @@ _sb_append:
     push af                 ; callee-cleaned stack now has only return
     
 sba_loop:
-    ; 1. Chequear l?mite: if (dst >= limit) exit
-    ; Comparamos HL con BC usando resta temporal
-    push hl
-    or a                    ; Clear carry
-    sbc hl, bc              ; HL = dst - limit
-    pop hl
-    jr nc, sba_done         ; Si no carry, dst >= limit, salir
-    
+    ; Unsigned HL >= BC, including a borrow across page boundaries.
+    ld a, l
+    sub c
+    ld a, h
+    sbc a, b
+    ret nc                  ; Si no carry, dst >= limit, salir
+
     ; 2. Leer fuente
     ld a, (de)
     or a
-    jr z, sba_done          ; Si es NULL, fin del string
-    
+    ret z                   ; Si es NULL, fin del string
+
     ; 3. Copiar
     ld (hl), a
     inc hl
     inc de
     jr sba_loop
-    
-sba_done:
-    ; HL = return value (new dst pointer)
-    ret
-
-; =============================================================================
-; void draw_badge_dither(uint8_t count) __z88dk_fastcall
-; Dibuja patr?n de tri?ngulos en AMBAS filas del banner (0 y 1).
-; count en L = n?mero de celdas (5 fijo)
-; phys_x = 32 - count (autom?tico)
-; =============================================================================
-_draw_badge_dither:
-    ld a, 32
-    sub l
-    ld c, a                 ; C = phys_x (preservado entre filas)
-    ld b, l                 ; B = count
-    push bc                 ; guardar count + phys_x para fila 1
-
-    ; --- Fila 0: base 0x4000 ---
-    ld hl, 0x4000
-    ld e, c
-    ld d, 0
-    add hl, de
-    call dbd_row
-
-    ; --- Fila 1: base 0x4020 ---
-    pop bc                  ; restaurar count (B) + phys_x (C)
-    ld hl, 0x4020
-    add hl, de              ; DE sigue siendo phys_x
-    ; fall through
-
-dbd_row:
-    ; Dibuja dither en B celdas a partir de HL
-    ; P4: pattern computed in-place via scf/rla instead of lookup table
-    ; Generates: 00, 01, 03, 07, 0F, 1F, 3F, 7F (triangle ramp)
-dbd_cell_loop:
-    push bc
-    push hl
-    xor a                   ; A = 0x00 (first scanline value)
-    ld b, 8
-dbd_scanline:
-    ld (hl), a              ; write current value
-    inc h                   ; next scanline
-    scf                     ; carry = 1
-    rla                     ; rotate left through carry: 0?1?3?7?F?1F?3F?7F
-    djnz dbd_scanline
-    pop hl
-    inc hl
-    pop bc
-    djnz dbd_cell_loop
-    ret
 
 ; =============================================================================
 ; OPTIMIZED C FUNCTIONS REPLACEMENT

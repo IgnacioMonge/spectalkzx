@@ -1,96 +1,156 @@
-# SpecTalkZX
+<a id="top"></a>
 
 <p align="center">
   <img src="images/spectalkzx-banner.png" alt="SpecTalkZX" width="90%">
 </p>
 
-<p align="center"><strong>IRC client for ZX Spectrum, Spectrum Next and the Spectranext cartridge</strong></p>
-
-<p align="center">🇪🇸 <a href="READMEsp.md">Leer en español</a></p>
+<h3 align="center">IRC in 64 columns for the ZX Spectrum, the Spectrum Next and the Spectranext cartridge</h3>
 
 <p align="center">
-  <strong>Installation:</strong>
-  <a href="#classic-zx--divmmc">Classic ZX / divMMC</a> ·
-  <a href="#native-spectrum-next">Native Spectrum Next</a> ·
-  <a href="#spectranext-cartridge">Spectranext cartridge</a>
+  <a href="https://github.com/IgnacioMonge/SpecTalkZX/releases/latest"><strong>Download</strong></a>
+  &nbsp;·&nbsp; <a href="#install"><strong>Install</strong></a>
+  &nbsp;·&nbsp; <a href="#start"><strong>Quick start</strong></a>
+  &nbsp;·&nbsp; <a href="#commands"><strong>Commands</strong></a>
+  &nbsp;·&nbsp; <a href="CHANGELOG.md"><strong>Changelog</strong></a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-ZX%20Spectrum%20%7C%20Next%20%7C%20Spectranext-blue" alt="Platform: ZX Spectrum, Next and Spectranext">
-  <img src="https://img.shields.io/badge/License-GPLv2-green" alt="License: GPLv2">
-  <img src="https://img.shields.io/badge/Version-1.4.2-orange" alt="Version: 1.4.2">
+  <sub><strong>English</strong> · <a href="READMEsp.md">Español</a> · <a href="READMEfr.md">Français</a> · <a href="READMEde.md">Deutsch</a> · <a href="READMEzh.md">简体中文</a> · <a href="READMEja.md">日本語</a> · <a href="READMEpl.md">Polski</a></sub>
 </p>
 
-Current release:
-[SpecTalkZX 1.4.2 Triton](https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.4.2).
+<p align="center">
+  <img src="images/readme/iris-platforms.gif" width="100%" alt="Classic ZX, Spectrum Next and Spectranext in a carousel: the platform in front, named below, shows chat, split view, the inbox, About, What’s New and the themes before the next one turns to the front">
+</p>
 
-Version 1.4.2 runs straight from the web on Spectranext firmware 1.0. The 1.4
-series learns IRC service logins on any network, keeps up with heavy channel
-traffic and draws text faster.
-Classic ZX, native Spectrum Next and Spectranext share the same interface,
-commands and configuration format.
+<p align="center"><img src="images/readme/iris-divider.svg" width="100%" height="4" alt=""></p>
 
----
+This guide covers **1.5.0 Iris**. [Download the latest stable release](https://github.com/IgnacioMonge/SpecTalkZX/releases/latest).
 
-## Contents
+**Get started** · [What’s new](#whats-new) · [Tour](#tour) · [Requirements](#requirements) · [Installation](#install) · [Quick start](#start)<br>
+**Using SpecTalkZX** · [Interface](#interface) · [Keyboard](#keyboard) · [IRC](#irc) · [Service login](#login) · [Commands](#commands) · [Configuration](#config)<br>
+**Reference** · [Spectranext limits](#spectranext) · [Build](#build) · [Troubleshooting](#help) · [License](#credits)
 
-- [Highlights in 1.4.2](#highlights-in-142)
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Screenshots](#screenshots)
-- [Interface](#interface)
-- [Keyboard Controls](#keyboard-controls)
-- [IRC Behaviour](#irc-behaviour)
-- [Commands](#commands)
-- [Configuration](#configuration)
-- [Spectranext limits](#spectranext-limits)
-- [Build](#build)
-- [Troubleshooting](#troubleshooting)
-- [License](#license)
-- [Author](#author)
+<a id="whats-new"></a>
 
----
+## What’s new in Iris
 
-## Highlights in 1.4.2
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="images/readme/iris-split.gif" width="100%" alt="Two channel panes receive messages side by side; the focus tag moves between them"><br>
+      <strong>Split view</strong> · Spectranext · <code>!split</code>
+    </td>
+    <td width="50%" align="center">
+      <img src="images/readme/iris-inbox.gif" width="100%" alt="A mention makes the envelope blink in the status bar; the inbox lists recent mentions"><br>
+      <strong>Mention inbox</strong> · Spectranext · <code>!inbox</code>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="images/readme/iris-next-themes.gif" width="100%" alt="The same chat in the four themes, from the platform banner to Alto"><br>
+      <strong>Four themes</strong> · Spectrum Next · <code>!theme 1</code>–<code>4</code>
+    </td>
+    <td width="50%" align="center">
+      <img src="images/readme/iris-fonts.gif" width="100%" alt="The same chat in Alto, switching between the Spectalk and Bow Commander fonts"><br>
+      <strong>Two chat fonts</strong> · Spectranext · <code>!font bow</code>
+    </td>
+  </tr>
+</table>
 
-- **Spectranext from the web**: **Load Resource URL** with the project address
-  starts SpecTalkZX without installing it. Needs cartridge firmware 1.0.
-- **Automatic service login**: a login sent to NickServ, NiCK, Q or any other
-  service is learned once the service answers, then sent on every connection.
-- **Steady under heavy traffic**: busy channels and long name lists no longer
-  lose blocks of received text.
-- **Faster text**: chat lines draw about 25% faster.
-- **Colour globe on native Next**: a new animated About screen.
-- **Clearer `!config`**: every setting appears under its configuration-file
-  name.
+1. **Split view.** With two windows open, press **Caps Shift + 4** or type `!split` to follow both conversations side by side. Each pane scrolls independently. Press **Caps Shift + 3** to switch the pane you type in and keep your draft.
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete user-visible change history
-and compatibility notes.
+2. **Mention inbox.** A blinking envelope tells you someone mentioned you in a channel. Open `!inbox` to read recent mentions, then press the channel’s window number to jump back into the conversation.
 
----
+3. **Server history in window `0`.** Server and network-service notices collect here. A `+` marks unread activity. Return to window `0` to read up to 13 lines of recent output. Replies to commands such as `/whois` stay in the window where you asked for them.
 
-## Requirements
+4. **Faster 64-column chat.** Iris draws text faster and keeps up better with incoming messages as the screen scrolls, especially in busy channels.
+
+5. **Paged memory on 48K, 128K and Spectrum Next.** Classic now comes as two builds. The **48K** build preloads modules, fonts, Help and both globes into divMMC RAM at startup, so a normal session reads nothing more from SD. With 256 KiB or more, the entire `SPECTALK.DAT` resource file also stays in divMMC RAM. The **128K** build preloads the modules and the entire `SPECTALK.DAT` into the Spectrum's own RAM banks. The **Next** now executes ten modules directly from MMU pages, up from eight in Triton. All three keep the mention inbox and server history in banked RAM.
+
+6. **Alto and new platform banners.** Alto, the fourth theme, pairs a striped header with a monochrome chat display. All three platforms have new banners. The native Next has its own Layer 2 design, rainbow divider and sphere connection indicator.
+
+7. **A second chat font.** Choose the Bow Commander lettering with `!font bow` or return to the original with `!font spectalk`. Both display `á é í ó ú ñ Ñ ¿` in incoming messages. `!save` remembers your choice.
+
+> [!TIP]
+> Upgrading from Triton? Keep your configuration and bookmarks. Classic has separate 48K and 128K ZIPs: install the program, OVL and DAT from one of them. On Spectranext, install all three from the same release. Native Next comes as one NEX. [Full changelog](CHANGELOG.md).
+
+<a id="tour"></a>
+
+## A tour of Iris
+
+Theme 1 uses each platform’s own banner. Themes 2, 3 and 4 are The Terminal, The Commander and Alto. You can use either chat font with any theme. Changing the font clears the active chat pane.
+
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <a href="images/iris-classic-theme.png"><img src="images/iris-classic-theme.png" width="100%" alt="Chat under the Classic banner with its four slanted stripes"></a><br>
+      <strong>Classic ZX</strong>
+    </td>
+    <td width="33%" align="center">
+      <a href="images/iris-next-theme.png"><img src="images/iris-next-theme.png" width="100%" alt="Black chat area with a rainbow divider and dark blue input line"></a><br>
+      <strong>Spectrum Next</strong>
+    </td>
+    <td width="33%" align="center">
+      <a href="images/iris-spectranext-theme.png"><img src="images/iris-spectranext-theme.png" width="100%" alt="Chat under the Spectranext banner"></a><br>
+      <strong>Spectranext</strong>
+    </td>
+  </tr>
+</table>
+
+Open `!about` for the rotating globe or `!changelog` for the Iris release highlights.
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="images/readme/iris-about.gif" width="100%" alt="The wireframe globe of The Terminal theme turns, then the colour globe of theme 1"><br>
+      <strong>About</strong> · Spectranext · <code>!about</code>
+    </td>
+    <td width="50%" align="center">
+      <img src="images/readme/iris-next-about.gif" width="100%" alt="The photographic Earth turns over the Layer 2 star field on Spectrum Next"><br>
+      <strong>About</strong> · Spectrum Next · <code>!about</code>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="images/iris-next-changelog.png"><img src="images/iris-next-changelog.png" width="100%" alt="Portrait of Iris beside the release highlights on Spectrum Next"></a><br>
+      <strong>What’s New</strong> · Spectrum Next · <code>!changelog</code>
+    </td>
+    <td width="50%" align="center">
+      <img src="images/readme/iris-next-split.gif" width="100%" alt="Two channel panes on Spectrum Next fill with new messages as they arrive"><br>
+      <strong>Split view</strong> · Spectrum Next · <code>!split</code>
+    </td>
+  </tr>
+</table>
+
+<p align="center"><img src="images/readme/iris-divider.svg" width="100%" height="4" alt=""></p>
+
+<a id="requirements"></a>
+
+## What you need
 
 | Target | Computer | Storage | Network |
 |---|---|---|---|
-| Classic | ZX Spectrum 48K, 128K, +2, +2A, +3 or compatible | divMMC/esxDOS SD storage | ZX-Uno-compatible UART, such as divTIESUS, with an ESP8266 running ESP-AT at 115200 baud |
+| Classic 48K | ZX Spectrum 48K or compatible | Boots from divMMC/esxDOS SD storage. The divMMC requires at least 128 KiB of its own RAM | ZX-Uno-compatible UART, such as divTIESUS, with an ESP8266 running ESP-AT at 115200 baud |
+| Classic 128K | ZX Spectrum 128K, +2, +2A, +3 or compatible | Boots from divMMC/esxDOS SD storage | Same as Classic 48K |
 | Native Next | ZX Spectrum Next with NextZXOS/esxDOS | SD card for the NEX and writable `/SYS/CONFIG` or `/SYS` | Configured internal ESP |
 | Spectranext | ZX Spectrum model supported by the Spectranext cartridge | Local cartridge XFS for configuration and bookmarks | Cartridge Wi-Fi; firmware `1.0` or later |
 
-Classic uses <code>SpecTalkZX.tap</code>, <code>SPECTALK.OVL</code> and
-<code>SPECTALK.DAT</code>. Keep all three files from the same release.
+Each Classic build uses <code>SpecTalkZX.tap</code>, <code>SPECTALK.OVL</code> and
+<code>SPECTALK.DAT</code>. Keep all three files from the same release and the same build: 48K and 128K files do not mix.
 Native Next uses one self-contained <code>SPECTALK.NEX</code>. Spectranext installs
-its matching files in cartridge storage from the web.
+its matching files in cartridge storage from the web; its
+<code>SPECTALK.TAP</code>, <code>SPECTALK.OVL</code> and
+<code>SPECTALK.DAT</code> must also come from the same release.
 
----
+<a id="install"></a>
 
 ## Installation
 
 ### Classic ZX / divMMC
 
-1. Download `spectalk_divmmc_v1.4.2.zip` from the
-   [1.4.2 release](https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.4.2).
+1. Download the **Classic 48K** ZIP for a 48K, or the **Classic 128K** ZIP for a
+   128K, +2, +2A or +3, from the
+   [latest published release](https://github.com/IgnacioMonge/SpecTalkZX/releases/latest).
 2. Copy <code>SpecTalkZX.tap</code>, <code>SPECTALK.OVL</code> and
    <code>SPECTALK.DAT</code> into the same directory on the SD card.
 3. Configure the ESP-AT bridge for **115200 baud**. Wi-Fi credentials can be
@@ -103,8 +163,8 @@ its matching files in cartridge storage from the web.
 
 ### Native Spectrum Next
 
-1. Download `spectalk_next_v1.4.2.zip` from the
-   [1.4.2 release](https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.4.2).
+1. Download the **Spectrum Next** ZIP from the
+   [latest published release](https://github.com/IgnacioMonge/SpecTalkZX/releases/latest).
 2. Configure the Spectrum Next internal ESP for the desired Wi-Fi network.
 3. Copy <code>SPECTALK.NEX</code> to the Next SD card.
 4. Launch it from the NextZXOS browser. Configuration and bookmarks are written
@@ -136,9 +196,9 @@ release.
    installer again; <code>/CFG/SPECTALK.CFG</code> and the five bookmark files
    are preserved.
 
----
+<a id="start"></a>
 
-## Quick Start
+## Quick start
 
 ```text
 /nick YourNick
@@ -158,188 +218,54 @@ Useful first setup:
 
 To save a complete session, open `!bm`. In bookmarks: **UP/DOWN** selects a slot, **S** stores the current server/channel snapshot, **A** marks it for startup, **ENTER** connects, **D** deletes, and **BREAK** saves/exits. **A** cycles autoconnect, autoconnect with autojoin, and off for the next startup; it also works while connected without changing the current session.
 
----
+<p align="center"><img src="images/readme/iris-divider.svg" width="100%" height="4" alt=""></p>
 
-## Screenshots
+<a id="interface"></a>
 
-The gallery combines captures from native Spectrum Next, Spectranext and
-Classic. Configuration, About and What's New show 1.4.1 Triton on a fictional
-demo network.
+## Using SpecTalkZX
 
-### Getting started and navigation
+The status bar shows your nick, the active window, network, modes, user count, clock, away indicator and connection state. Window `0` belongs to the server. Windows `1`–`9` hold channels or private chats. Switch directly with `/0`–`/9` or `!0`–`!9`. Channel names can be up to 21 characters including the leading `#` or `&`. Longer names produce an error. If a server forces you to join one, the client leaves it.
 
-<table>
-  <tr>
-    <td align="center" valign="top" width="50%">
-      <strong>Spectranext</strong><br>
-      <a href="images/snapshot-run-from-web.png"><img src="images/snapshot-run-from-web.png" width="420" alt="SpecTalkZX loading screen when run from the web on Spectranext"></a><br>
-      <sub>SpecTalkZX loading screen on the Spectranext cartridge.</sub>
-    </td>
-    <td align="center" valign="top" width="50%">
-      <strong>Choose your nick</strong><br>
-      <a href="images/snapshot-nick.png"><img src="images/snapshot-nick.png" width="420" alt="Choosing an IRC nick"></a><br>
-      <sub>First-run nick selection before opening a server connection.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" valign="top" width="50%">
-      <strong>Connected server</strong><br>
-      <a href="images/snapshot-connected.png"><img src="images/snapshot-connected.png" width="420" alt="Connected to Libera Chat"></a><br>
-      <sub>The server window after Spectranext connects to IRC.</sub>
-    </td>
-    <td align="center" valign="top" width="50%">
-      <strong>Window navigation</strong><br>
-      <a href="images/snapshot-options.png"><img src="images/snapshot-options.png" width="420" alt="Server and channel windows"></a><br>
-      <sub>The tab bar keeps the server and active channel contexts one key away.</sub>
-    </td>
-  </tr>
-</table>
+**While chatting.** Bottom-row notifications use the small Ikkle-4 font. Press **ENTER** on a private-message notification to open the conversation. Channel mentions collect in `!inbox` for the current session. **BREAK** closes the inbox, and disconnecting empties it.
 
-### Conversation and discovery
+**Reading the chat.** Use `!nickcolor` for per-nick colours, `!timestamps` for off, on or smart timestamps, and `!divider` for channel separators. In split view the timestamps stack beside each pane. The highlighted header shows where your next message will go.
 
-<table>
-  <tr>
-    <td align="center" valign="top" width="33%">
-      <strong>Joining a channel</strong><br>
-      <a href="images/snapshot-joining.png"><img src="images/snapshot-joining.png" width="280" alt="Joining an IRC channel"></a><br>
-      <sub>Join progress and channel context remain visible during registration.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>Live conversation</strong><br>
-      <a href="images/snapshot-chat.png"><img src="images/snapshot-chat.png" width="280" alt="IRC conversation on native Spectrum Next"></a><br>
-      <sub>Native Spectrum Next chat with timestamps, nick colours, modes and unread state.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>Fast private reply</strong><br>
-      <a href="images/snapshot-fast-reply.png"><img src="images/snapshot-fast-reply.png" width="280" alt="Fast reply to a private message"></a><br>
-      <sub>Press ENTER on a private-message notification to open the conversation.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" valign="top" width="33%">
-      <strong>Friends online</strong><br>
-      <a href="images/snapshot-friends-online.png"><img src="images/snapshot-friends-online.png" width="280" alt="Friend detection"></a><br>
-      <sub>Friends found during NAMES are collected into one compact notification.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>Channel users</strong><br>
-      <a href="images/snapshot-users.png"><img src="images/snapshot-users.png" width="280" alt="Channel user list"></a><br>
-      <sub>The paginated four-column /names view keeps long nick lists readable.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>Channel search</strong><br>
-      <a href="images/snapshot-channel-search.png"><img src="images/snapshot-channel-search.png" width="280" alt="Channel search results"></a><br>
-      <sub>Search and paging present large channel lists without colliding with input.</sub>
-    </td>
-  </tr>
-</table>
+<a id="keyboard"></a>
 
-### Management and information
-
-<table>
-  <tr>
-    <td align="center" valign="top" width="33%">
-      <strong>Bookmarks</strong><br>
-      <a href="images/snapshot-bookmarks.png"><img src="images/snapshot-bookmarks.png" width="280" alt="IRC bookmark manager"></a><br>
-      <sub>Five independent slots store server, port, channels and startup policy.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>Configuration</strong><br>
-      <a href="images/snapshot-config.png"><img src="images/snapshot-config.png" width="280" alt="Configuration overview with configuration-file names"></a><br>
-      <sub>Every active setting appears under the name it has in the configuration file.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>Connection status</strong><br>
-      <a href="images/snapshot-status.png"><img src="images/snapshot-status.png" width="280" alt="Connection status"></a><br>
-      <sub>Network state, latency, uptime and open windows are summarized together.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" valign="top" width="33%">
-      <strong>Command help</strong><br>
-      <a href="images/snapshot-help.png"><img src="images/snapshot-help.png" width="280" alt="Built-in command help"></a><br>
-      <sub>Built-in help covers local and IRC commands without leaving the client.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>About</strong><br>
-      <a href="images/snapshot-about.png"><img src="images/snapshot-about.png" width="280" alt="Animated colour globe About screen on native Spectrum Next"></a><br>
-      <sub>Native Spectrum Next spins a colour globe over a starfield during a live connection.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>What's New</strong><br>
-      <a href="images/snapshot-changes.png"><img src="images/snapshot-changes.png" width="280" alt="SpecTalkZX 1.4.1 Triton What's New screen"></a><br>
-      <sub>The 1.4.1 Triton screen lists the release highlights.</sub>
-    </td>
-  </tr>
-</table>
-
-### Themes
-
-<table>
-  <tr>
-    <td align="center" valign="top" width="33%">
-      <strong>Theme 1</strong><br>
-      <a href="images/snapshot-theme-1-away.png"><img src="images/snapshot-theme-1-away.png" width="280" alt="Theme 1 with away state"></a><br>
-      <sub>Default palette showing away state, notifications and coloured nicks.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>Theme 2</strong><br>
-      <a href="images/snapshot-theme-2.png"><img src="images/snapshot-theme-2.png" width="280" alt="Theme 2"></a><br>
-      <sub>Green terminal-style palette with the same full IRC interface.</sub>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <strong>Theme 3</strong><br>
-      <a href="images/snapshot-theme-3.png"><img src="images/snapshot-theme-3.png" width="280" alt="Theme 3"></a><br>
-      <sub>High-contrast blue/red palette.</sub>
-    </td>
-  </tr>
-</table>
-
----
-
-## Interface
-
-- **64-column chat display** with a custom 4-pixel font.
-- **Up to 10 windows**: server window `0` plus channel or private-chat windows `1` to `9`.
-- **Direct window switching** with `!0` through `!9` or `/0` through `/9`.
-- **EDIT selector** with unread/mention markers and direct numeric selection.
-- **Three themes** with distinct status indicators and colour behaviour.
-- **Per-nick colours** with `!nickcolor`.
-- **Smart notifications** using the Ikkle-4 mini-font at the bottom row.
-- **PM quick reply**: ENTER on a PM notification opens a private chat with the sender.
-- **Optional timestamps**: off, on, or smart.
-- **Channel context dividers** with `!divider`.
-- **Status bar** with nick, current window, network/modes, user count, clock, away marker, and three-state connection indicator.
-
-
-## Keyboard Controls
+### Keyboard controls
 
 | Key | Action |
 |-----|--------|
 | **ENTER** | Send message, run command, or accept an action |
-| **EDIT** | Open or close the channel selector |
+| **EDIT** | Open or close the channel selector. `!` marks a mention and `+` marks other unread activity. |
+| **INV VIDEO** (Caps Shift + 4) | Turn split view on or off (`!split`) |
+| **TRUE VIDEO** (Caps Shift + 3) | In split view, focus the other pane. With EDIT open, the highlighted tab stays selected. ENTER opens it in the focused pane. |
 | **DELETE** | Delete character behind cursor |
 | **LEFT/RIGHT** | Move cursor or selection |
 | **UP/DOWN** | Command history or row selection |
 | **Symbol Shift + LEFT/RIGHT** | Word-by-word cursor movement |
 | **Symbol Shift + DELETE** | Delete previous word |
-| **BREAK** | Dismiss notification, cancel paging, or leave a secondary screen |
+| **BREAK** | Dismiss notification, cancel paging (also after 75 to 90 seconds without a key), or leave a secondary screen |
 | **ENTER on PM notification** | Open a private chat with the sender |
 
----
+<a id="irc"></a>
 
-
-## IRC Behaviour
+## IRC behaviour
 
 - Supports the usual IRC workflow: `JOIN`, `PART`, `QUIT`, `NICK`, `PRIVMSG`, `NOTICE`, `TOPIC`, `MODE`, `KICK`, `WHO`, `WHOIS`, `LIST`, and `NAMES`.
-- Supports CTCP `VERSION`, `PING`, `TIME`, and `ACTION`.
+- Supports CTCP `VERSION`, `PING`, `TIME`, and `ACTION`. After a reply,
+  further CTCP requests get none for 2 to 3 seconds.
+- Notices from other users appear as `-nick- message`, with a timestamp when enabled.
 - NickServ can be used manually with `/id` or automatically with `nickpass=`, which is sent after the MOTD.
 - `nickserv=` can override the service nick when a network does not use standard `NickServ` naming.
 - Friends are monitored through `!friend`; JOIN/NAMES results generate compact notifications.
 - Ignores are managed with `/ignore`, including `-nick` removal.
 - Away state supports manual `/away` and idle `!autoaway`.
 - Connection checks detect silent disconnects and remain active during About.
+- Own nicks are limited to 17 characters. `/nick` shortens longer names; a longer nick set with `/raw` on a server that allows it is not recognised as your own (your JOIN, PART, KICK and MODE lines) until you reconnect.
 - Long sessions keep channel user counts more stable through NAMES handling and optional `!countsync`.
+
+<a id="login"></a>
 
 ### Service login
 
@@ -368,20 +294,22 @@ Identify as usual on any network and SpecTalkZX learns how you did it:
 - **Next connection.** The saved login, or `nickpass=`, is sent once after
   the MOTD. Autojoin waits for `+r` or `900`, or 5 seconds if neither comes.
 - **Retrying.** A new login replaces a pending one, so a mistyped password can
-  be corrected straight away. A pending login is discarded on disconnect; the
-  last confirmed one stays on disk and returns when you reload its bookmark or
-  restart.
+  be corrected straight away. A pending login is discarded on disconnect (or by
+  an `/id` too long to store), and the login in use before it, if any, comes
+  back for the next connection. The last confirmed one also stays on disk.
 - **Limits.** One service destination of up to 31 characters and a command of
   up to 63; channels, several destinations and `|` are rejected. The command is
   replayed verbatim and stored as plaintext in configuration and bookmark
-  files, so only reusable credentials work. SASL, CertFP, IRC `PASS`, `/raw`
-  and changing OTP/TOTP codes are not supported.
+  files, so only reusable credentials work. SASL, CertFP and changing OTP/TOTP
+  codes are not supported. `/pass` handles the IRC server password separately;
+  `/raw` does not teach a service login.
 - `/id` and `nickpass=` remain available as the classic IDENTIFY path.
 
----
-## Commands
+<a id="commands"></a>
 
-### Local Commands
+## Command reference
+
+### Local commands
 
 | Command | Alias | Description |
 |---------|-------|-------------|
@@ -389,10 +317,13 @@ Identify as usual on any network and SpecTalkZX learns how you did it:
 | `!status` | `!s` | Show connection, latency, uptime, and window status |
 | `!init` | `!i` | Restart the network connection |
 | `!config` | `!cfg` | Show all current settings |
-| `!theme N` | | Switch theme `1`, `2`, or `3` |
+| `!theme N` | | Switch theme `1`, `2`, `3`, or `4` |
+| `!font NAME` | | Switch main font `spectalk` (default) or `bow`; clears the focused chat area, `!save` keeps it |
 | `!about` | | Animated About screen |
 | `!changelog` | | What's New screen |
 | `!bookmarks` | `!bm` | Open the IRC bookmark manager |
+| `!inbox` | | Read recent mentions; envelope = unread; `0`–`9` opens a window |
+| `!split` | `!sp` | Split view: the current window on the left (focused), the previous one on the right; the selector, `/0-9` and `/close` act on the focused pane; needs two windows |
 | `!save` | `!sv` | Save config and current session |
 | `!autoconnect` | `!ac` | Toggle startup server connection |
 | `!autojoin` | | Toggle replay of saved channels after registration |
@@ -412,15 +343,15 @@ Identify as usual on any network and SpecTalkZX learns how you did it:
 Toggle commands with no argument alternate their state; they accept `on`/`off`/`1`/`0`.
 `!timestamps` also accepts `smart`.
 
-### IRC Commands
+### IRC commands
 
 | Command | Alias | Description |
 |---------|-------|-------------|
 | `/server [host [port]\|host:port]` | `/connect` | No args: show state or reconnect saved server; otherwise connect to the given host |
 | `/nick [name]` | | View or set nick |
-| `/pass [password\|clear\|none]` | | View/set stored password; `clear`/`none` remove it for the next connection |
+| `/pass [password\|clear\|none]` | | Show password status, set the next connection password, or remove it with `clear`/`none` |
 | `/id [password]` | | Identify with NickServ or configured service nick |
-| `/login service command [arguments]` | | Send any service login command; the service's reply confirms it |
+| `/login service command [arguments]` | | Send a service login command; server `+r` or `900` confirms it |
 | `/join channel\|#channel\|&channel` | `/j` | Join a bare, `#`- or `&`-prefixed channel |
 | `/part [#channel\|&channel] [message]` | `/p` | Leave the current or named `#`/`&` channel |
 | `/msg nick text` | `/m` | Send private message |
@@ -444,20 +375,30 @@ Toggle commands with no argument alternate their state; they accept `on`/`off`/`
 | `/channels` | `/w` | List open windows |
 | `/0`..`/9` | | Switch to a numbered window |
 
-`/pass` only updates the stored password used when opening the next connection; it
-does not send an immediate IRC `PASS` command. The numeric `!0`..`!9` and
-`/0`..`/9` forms select numbered windows directly.
+`/pass password` prepares the password for the next connection, including a new
+host or port selected with `/server`. The client sends IRC `PASS` during
+registration. The password then belongs to that host and port. Changing
+either clears the inherited password unless you prepare another with `/pass`
+first. Selecting a bookmark loads its own password, replacing any prepared one.
 
-See [Service login](#service-login) for how `/login` learns and replays a
+Manual server names can contain up to 31 characters. The port accepts up to
+five decimal digits and defaults to 6667.
+
+The numeric `!0`..`!9` and `/0`..`/9` forms select numbered windows directly.
+
+See [Service login](#login) for how `/login` learns and replays a
 login.
 
----
+<a id="config"></a>
 
 ## Configuration
 
 SpecTalkZX writes the current configuration with `!save`. Classic and native
 Next load `SPECTALK.CFG` from `/SYS/CONFIG/`, with `/SYS/` as a fallback.
 Spectranext loads `/CFG/SPECTALK.CFG` from local cartridge XFS.
+
+Copy [SPECTALK.CFG.example](SPECTALK.CFG.example) as `SPECTALK.CFG` to start
+with an editable configuration.
 
 ```ini
 nick=MyNick
@@ -470,6 +411,7 @@ autoconnect=1
 autojoin=1
 channels=#spectrum,#zx
 theme=1
+font=spectalk
 timestamps=2
 autoaway=15
 beep=1
@@ -484,8 +426,8 @@ friends=Friend1,Friend2
 ignores=NoisyNick
 ```
 
-
-Supported settings:
+<details>
+<summary><strong>All supported settings</strong></summary>
 
 | Setting | Values | Notes |
 |---------|--------|-------|
@@ -500,7 +442,8 @@ Supported settings:
 | `autojoin` | `0`/`1` | Join saved `channels` after IRC registration |
 | `bookmark` | `0`, `1`–`5`, `128`–`133` | Startup choice saved by **A**; overrides the current profile at boot |
 | `channels` | Comma-separated channels | Session restore channel list |
-| `theme` | `1`, `2`, `3` | Colour theme |
+| `theme` | `1`, `2`, `3`, `4` | Colour theme |
+| `font` | `spectalk`, `bow` | Main font, read at startup; other values use `spectalk` |
 | `timestamps` | `0`, `1`, `2` | Off, on, smart |
 | `beep` | `0`/`1` | Mention sound |
 | `click` | `0`/`1` | Key click sound |
@@ -508,18 +451,20 @@ Supported settings:
 | `divider` | `0`/`1` | Channel context separators |
 | `countsync` | `0`/`1` | Idle user-count resync |
 | `notif` | `0`/`1` | Bottom-row notifications |
-| `nickcolor` | `0`/`1` | Per-nick colours |
+| `nickcolor` | `0`/`1` | Per-nick colours. Without it the theme decides; `!theme` applies the new theme's choice |
 | `autoaway` | `0`-`60` | Idle minutes, `0` disables |
 | `tz` | `-12`..`+12` or `rtc` | Numeric SNTP offset or a local RTC where supported |
 | `tzlast` | `-12`..`+12` | Last numeric timezone used when leaving RTC mode |
 | `friends` | Comma-separated nicks | Up to five tracked friends |
 | `ignores` | Comma-separated nicks | Up to five ignored nicks |
 
+</details>
+
 Notable settings:
 
 - `bookmark=1`–`5` selects a stored server for startup; `129`–`133` also enables autojoin. `128` disables both; absent or `0` uses the ordinary configuration. **A** saves this choice with **BREAK**. A missing selected bookmark prevents automatic connection. Explicit `!autoconnect` or `!autojoin` commands return to the current profile.
-
 - `autoconnect=1` connects to the saved server on startup.
+- `!save` keeps up to nine channel names in `channels=`, including when the configuration exceeds 512 bytes.
 - `autojoin=1` replays the saved `channels=` list after IRC registration and after any required NickServ grace period.
 - On Classic and native Next, `tz=rtc` uses a detected local RTC. Spectranext
   has no Z80-visible RTC: it uses UDP/SNTP and falls back from `rtc` to
@@ -533,7 +478,9 @@ and native Next, falling back to `/SYS/SPTBM1.CFG` through `SPTBM5.CFG` when
 `/SYS/CONFIG` is absent. Spectranext uses `/CFG/SPTBM1.CFG` through
 `SPTBM5.CFG`.
 
----
+<p align="center"><img src="images/readme/iris-divider.svg" width="100%" height="4" alt=""></p>
+
+<a id="spectranext"></a>
 
 ## Spectranext limits
 
@@ -546,17 +493,27 @@ and native Next, falling back to `/SYS/SPTBM1.CFG` through `SPTBM5.CFG` when
 - Configuration and bookmarks are saved in XFS. A power loss during a write can
   leave the file incomplete.
 
----
+<a id="build"></a>
 
-## Build
+## Building from source
 
-Requirements: z88dk with SDCC support, GNU Make, Python 3.8 or newer, and a
+Requirements: z88dk with SDCC support, GNU Make, Python 3.10 or newer, and a
 POSIX-compatible shell toolset. On Windows, w64devkit provides the required
-Make and shell utilities.
+Make and shell utilities. Pillow >=9.1 is required for the image tools and
+preflight checks. Install it for the interpreter selected by `PYTHON`:
 
 ```sh
-# Classic ZX
+export PYTHON=python3.10
+"$PYTHON" -m pip install -r requirements-build.txt
+make check NO_COLOR=1
+```
+
+```sh
+# Classic 48K (same as make classic48)
 make NO_COLOR=1
+
+# Classic 128K
+make classic128 NO_COLOR=1
 
 # Native Spectrum Next
 make next NO_COLOR=1
@@ -567,6 +524,7 @@ make spectranext-direct NO_COLOR=1 SPXN_DIR=/path/to/Spectranext/driver
 
 # Release builds
 make release NO_COLOR=1
+make release NO_COLOR=1 PLATFORM=classic128
 make release NO_COLOR=1 PLATFORM=next
 make release NO_COLOR=1 PLATFORM=spectranext SPXN_DIR=/path/to/Spectranext/driver
 ```
@@ -580,9 +538,13 @@ Build outputs:
 - `build/spectranext-direct/` from `make spectranext-direct` (`boot.zx`, TAP,
   OVL, DAT and listing, ready to host over HTTPS)
 
-The Spectranext target also needs the driver directory from the Spectranext SDK.
+Both Classic builds use the same TAP, OVL and DAT names: copy one build's
+files elsewhere before you make the other.
 
----
+The Spectranext target also needs the `driver` directory from the
+**SpectraNext v1.0.0 SDK**, selected with `SPXN_DIR`.
+
+<a id="help"></a>
 
 ## Troubleshooting
 
@@ -595,17 +557,19 @@ The Spectranext target also needs the driver directory from the Spectranext SDK.
 | Indicator is ready but IRC will not connect | Wi-Fi credentials, hostname and plaintext IRC port |
 | Startup stops on esxDOS/DAT | Classic divMMC mounted; all three files together and from one build |
 | Help/About/bookmarks fail | `SPECTALK.OVL` or `SPECTALK.DAT` is missing or stale |
+| Every command answers `Unknown command`, or messages are blank or garbled | The program and `SPECTALK.DAT` are not from the same build: install all the files of one release again |
+| Spectranext: some messages are blank but commands work, and the Inbox or split view is unavailable | The cartridge did not grant its memory pages, which may happen after several restarts: try switching the Spectrum off and on |
 | Spectranext does not start or install | Firmware `1.0` or later, Wi-Fi connected, and **Load Resource URL** `https://ignaciomonge.github.io/spectalkzx/` (or `/install/`) |
 | Clock remains at `00:00` | SNTP access and numeric timezone; Classic and native Next may also use `!tz rtc` |
 | NickServ identify fails | Use `/id`, `nickpass=` or the `nickserv=` override |
 | Too much JOIN/PART noise | Toggle `!traffic` |
 | Channel counts drift | Keep `!countsync` enabled or run `/names` |
-| Accented text looks odd | UTF-8 is converted to the ZX display character set |
+| Accented text looks odd | Chat supports Spanish accents and `ñ`/`Ñ` from UTF-8 or Latin-1; other characters and notifications use simplified forms |
 | `/reply` has no target | Receive a PM first so its sender can be remembered |
 
----
+<a id="credits"></a>
 
-## License
+## License and credits
 
 SpecTalkZX is free software released under the **GNU General Public License
 v2.0**.
@@ -613,13 +577,17 @@ v2.0**.
 Includes code derived from:
 
 - **BitchZX** IRC client.
+- Einar Saukas’s ZX0 decoder for the native Next artwork. [BSD 3-Clause license](release/about_earth/ZX0-LICENSE.txt).
 - UART driver work by **Nihirash**.
 - **Ikkle-4** mini font by Jack Oatley.
+- The `bow` main font, adapted from the 4×8 font of **Bow Commander**
+  (Shrek / MB Maniax, 2026), as shipped in the Spectranext firmware 1.3
+  browser; public domain.
 
----
+<p align="center"><img src="images/readme/iris-divider.svg" width="100%" height="4" alt=""></p>
 
-## Author
-
-**M. Ignacio Monge Garcia** — 2025–2026
-
-*Connecting the ZX Spectrum to IRC since 2025.*
+<p align="center">
+  <strong>M. Ignacio Monge Garcia</strong> · 2025–2026<br>
+  <em>Connecting the ZX Spectrum to IRC since 2025.</em><br>
+  <sub><a href="#top">Back to top</a></sub>
+</p>

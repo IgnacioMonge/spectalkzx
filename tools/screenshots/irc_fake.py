@@ -21,6 +21,7 @@ NICKS = [
     "jetpac",
 ]
 CHAT = [
+    ("retrogal", "spectalk: welcome to Iris! Try the new split view."),
     ("retrogal", "Welcome to #spectrum! Grab a cuppa and a cassette."),
     ("zxfan", "Just finished my divTIESUS build, works first time"),
     ("pixeljoe", "anyone tried the new colour globe on the Next?"),
@@ -52,6 +53,7 @@ def serve(conn):
             who, text = next(chat)
             try:
                 send(f":{who}!{who}@198.51.100.{len(who)} PRIVMSG #spectrum :{text}")
+                send(f":{who}!{who}@198.51.100.{len(who)} PRIVMSG #next :{text.replace('48K', 'Next')}")
             except OSError:
                 return
             time.sleep(1.5)
@@ -90,7 +92,7 @@ def serve(conn):
                 for chan in arg.split(" ")[0].split(","):
                     send(f":{nick}!~zx@203.0.113.7 JOIN :{chan}")
                     send(
-                        f":{SERVER} 332 {nick} {chan} :ZX Spectrum chat | SpecTalkZX 1.4.2 Triton is out"
+                        f":{SERVER} 332 {nick} {chan} :ZX Spectrum chat | SpecTalkZX 1.5.0 Iris"
                     )
                     send(f":{SERVER} 333 {nick} {chan} retrogal 1790000000")
                     send(f":{SERVER} 353 {nick} = {chan} :{nick} " + " ".join(NICKS))

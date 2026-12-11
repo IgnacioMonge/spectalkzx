@@ -22,6 +22,11 @@ EXTERN _input_cache_invalidate
 IFDEF SPECTALK_NEXT
 EXTERN _next_rtc_drvapi
 EXTERN _next_rtc_getdate
+EXTERN _rtc_seconds
+ELSE
+IFNDEF SPECTALK_SPECTRANEXT
+EXTERN _classic_rtc_mask
+ENDIF
 ENDIF
 
 DEFC ZXUNOADDR  = $FC3B
@@ -48,6 +53,10 @@ _rtc_seed_ovl:
 ELSE
 
 _rtc_seed_ovl:
+IFNDEF SPECTALK_NEXT
+    xor a
+    ld (_classic_rtc_mask),a
+ENDIF
     call rtc_try_drvapi
     jr nc, rtc_seed_ok
 rtc_try_getdate_seed:
@@ -74,6 +83,9 @@ rtc_seed_ok:
     dec hl
     ld a, (hl)
     ld (_time_second), a
+IFDEF SPECTALK_NEXT
+    ld (_rtc_seconds), a
+ENDIF
     ld a, (23672)
     ld (_last_frames_lo), a
     ld hl, 0
@@ -215,6 +227,7 @@ next_esp_reset_write:
     ret
 ENDIF
 
+IFNDEF SPECTALK_NEXT
 ; --- DivTIESUS PCF8563 direct path ------------------------------------------
 
 rtc_try_pcf8563:
@@ -231,6 +244,7 @@ rtc_pcf_mask_loop:
     ret
 rtc_pcf_mask_ok:
     pop af
+    ld (_classic_rtc_mask),a
     or a
     ret
 
@@ -421,4 +435,5 @@ bcd_to_bin:
     or a
     ret
 
+ENDIF
 ENDIF

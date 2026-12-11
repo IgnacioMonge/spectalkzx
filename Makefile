@@ -25,6 +25,7 @@ MAP     = $(OUTPUT).map
 BUILD_DIR = build
 LOG     = $(BUILD_DIR)/build.log
 BPE_STAMP = $(BUILD_DIR)/.bpe.stamp
+BPE_PLATFORM = $(BUILD_DIR)/.bpe-platform
 TOOLCHAIN_VERSION = $(BUILD_DIR)/toolchain.version
 EVIDENCE_DIR = $(BUILD_DIR)/evidence
 SPXN_BOOTSTRAP_SIZE = 256
@@ -38,12 +39,16 @@ NEXT_RESIDENT = $(BUILD_DIR)/next-resident.img
 C_SOURCES    = src/main_build.c
 
 PLATFORM ?= classic
+ifneq ($(shell cat "$(BPE_PLATFORM)" 2>/dev/null),$(PLATFORM))
+.PHONY: bpe-platform-change
+$(BPE_STAMP): bpe-platform-change
+endif
 SPXN_DIR ?=
 SKIP_CHECK ?= 0
 
 ifeq ($(PLATFORM),next)
 TARGET = +zxn
-ASM_SOURCES = asm/next_uart.asm asm/next_clock.asm asm/next_data.asm asm/spectalk_asm.asm asm/next_overlay_loader.asm
+ASM_SOURCES = asm/inbox_ram.asm asm/next_uart.asm asm/next_clock.asm asm/next_data.asm asm/spectalk_asm.asm asm/next_overlay_loader.asm
 TARGET_FLAGS = -DSPECTALK_NEXT -Ca-DSPECTALK_NEXT
 TARGET_ASM_FLAGS = -DSPECTALK_NEXT
 OVERLAY_LOAD_ADDR = 2000
@@ -57,30 +62,40 @@ endif
 override SPXN_DIR := $(subst \,/,$(SPXN_DIR))
 override SPXN_DIR := $(abspath $(SPXN_DIR))
 C_SOURCES += $(SPXN_DIR)/spxresolve.c
-ASM_SOURCES  = asm/spectalk_asm.asm asm/overlay_loader.asm \
+ASM_SOURCES  = asm/inbox_ram.asm asm/spectalk_asm.asm asm/overlay_loader.asm \
                $(SPXN_DIR)/spxn_rom.asm \
-               $(SPXN_DIR)/adapters/xfs_compat.asm
+               asm/spxn_xfs_resident.asm
+# Driver XFS bindings, shared by the resident adapter and SPCTLK4's writer.
+SPXN_XFS_DEFS = SPXN_XFS_KEEP_HANDLES \
+                SPXN_XFS_STATE_BASE=0x5B80 \
+                SPXN_XFS_DIR_SCRATCH=0x5CB6 \
+                SPXN_XFS_SCRATCH_PRESERVE_BASE=0x5CB6 \
+                SPXN_XFS_SCRATCH_PRESERVE_SIZE=128 \
+                SPXN_XFS_SCRATCH_PRESERVE_BACKUP=0x5B00
 TARGET_FLAGS = -DSPECTALK_SPECTRANEXT -Ca-DSPECTALK_SPECTRANEXT \
                -DSPXN_ROM_HELD -Ca-DSPXN_ROM_HELD \
-               -Ca-DSPXN_XFS_KEEP_HANDLES \
-               -Ca-DSPXN_XFS_STATE_BASE=0x5B80 \
-               -Ca-DSPXN_XFS_DIR_SCRATCH=0x5CB6 \
-               -Ca-DSPXN_XFS_SCRATCH_PRESERVE_BASE=0x5CB6 \
-               -Ca-DSPXN_XFS_SCRATCH_PRESERVE_SIZE=128 \
-               -Ca-DSPXN_XFS_SCRATCH_PRESERVE_BACKUP=0x5B00 \
-               -I$(SPXN_DIR)
+               $(addprefix -Ca-D,$(SPXN_XFS_DEFS)) \
+               -I$(SPXN_DIR) -Ca-I$(SPXN_DIR)
 TARGET_ASM_FLAGS = -DSPECTALK_SPECTRANEXT -DSPXN_ROM_HELD
 OVERLAY_LOAD_ADDR = 2000
 OVERLAY_CAP = 4096
 UART_DESC = Spectranext ROM sockets (no UART/ESP-AT)
 RESIDENT_TARGET = $(TAP)
-else
-ASM_SOURCES  = asm/divmmc_uart.asm asm/spectalk_asm.asm asm/overlay_loader.asm
-TARGET_FLAGS =
-TARGET_ASM_FLAGS =
+else ifeq ($(PLATFORM),classic128)
+ASM_SOURCES  = asm/divmmc_uart.asm asm/classic_rtc.asm asm/spectalk_asm.asm asm/overlay_loader.asm
+TARGET_FLAGS = -DSPECTALK_CLASSIC128 -Ca-DSPECTALK_CLASSIC128 -Ca-I$(BUILD_DIR)
+TARGET_ASM_FLAGS = -DSPECTALK_CLASSIC128
 OVERLAY_LOAD_ADDR =
 OVERLAY_CAP = 2048
-UART_DESC = divMMC/divTiesus (115200 baud)
+UART_DESC = divMMC/divTiesus (115200 baud, 128K)
+RESIDENT_TARGET = $(TAP)
+else
+ASM_SOURCES  = asm/divmmc_uart.asm asm/classic_rtc.asm asm/divmmc_ram.asm asm/spectalk_asm.asm asm/overlay_loader.asm
+TARGET_FLAGS = -DSPECTALK_CLASSIC48 -Ca-DSPECTALK_CLASSIC48 -Ca-I$(BUILD_DIR)
+TARGET_ASM_FLAGS = -DSPECTALK_CLASSIC48
+OVERLAY_LOAD_ADDR =
+OVERLAY_CAP = 2048
+UART_DESC = divMMC/divTiesus (115200 baud, 48K)
 RESIDENT_TARGET = $(TAP)
 endif
 
@@ -92,36 +107,67 @@ ASM_MODULE_SOURCES = asm/spectalk_asm/00_preamble.asm \
                      asm/spectalk_asm/20_rx_ring_uart.asm \
                      asm/spectalk_asm/30_rendering.asm \
                      asm/spectalk_asm/40_text_numeric_screen.asm \
+                     asm/spectalk_asm/45_split_view.asm \
                      asm/spectalk_asm/50_main_output.asm \
                      asm/spectalk_asm/60_protocol_storage.asm \
                      asm/spectalk_asm/70_input_lookup.asm \
                      asm/spectalk_asm/80_ui_runtime.asm
-ASM_DEP_SOURCES = $(ASM_SOURCES) $(ASM_MODULE_SOURCES)
-BPE_INPUTS = src/spectalk.c src/config_load.c src/config_apply.c src/irc_handlers.c src/user_cmds.c src/net_classic.c src/clock_classic.c \
+ASM_DEP_SOURCES = $(ASM_SOURCES) $(ASM_MODULE_SOURCES) asm/spectalk_asm/main_hline.asm
+ifneq ($(filter classic classic48 classic128,$(PLATFORM)),)
+ASM_DEP_SOURCES += vendor/uartzx/divmmc_fast.inc vendor/uartzx/divmmc_try_write_fast.inc
+ifneq ($(filter classic classic48,$(PLATFORM)),)
+ASM_DEP_SOURCES += asm/spectalk_asm/dmc_partial_read.inc
+endif
+else ifeq ($(PLATFORM),next)
+ASM_DEP_SOURCES += vendor/uartzx/next_core_try.inc vendor/uartzx/next_try_write.inc vendor/uartzx/next_flow.inc
+else ifeq ($(PLATFORM),spectranext)
+ASM_DEP_SOURCES += $(SPXN_DIR)/spxn.h $(SPXN_DIR)/spxn_rom.h \
+                   $(wildcard $(SPXN_DIR)/lib/spxn_rom/*.asm $(SPXN_DIR)/lib/spxn_rom/*.inc \
+                              $(SPXN_DIR)/lib/xfs_compat/*.asm $(SPXN_DIR)/lib/xfs_compat/*.inc)
+endif
+BPE_INPUTS = src/inbox_capture.c src/inbox_storage.c src/inbox.c include/inbox.h src/spectalk.c src/config_load.c src/font_load.c src/config_apply.c src/irc_handlers.c src/user_cmds.c src/net_classic.c src/clock_classic.c \
              src/net_spectranext.c src/clock_spectranext.c \
-             include/spectalk.h include/spectalk_net.h include/spectalk_clock.h \
-             src/SPECTALK.DAT src/SPECTALK_HELP.txt overlay/overlay_api.h overlay/xfs_write_ovl.asm overlay/esx_write_ovl.asm \
-             overlay/overlay_entry2.asm overlay/earth_about_render.asm \
-             tools/bpe_build.py tools/bpe_compress.py \
+             include/spectalk.h include/spectalk_contract.h include/spectalk_net.h include/spectalk_clock.h \
+             src/SPECTALK.DAT src/SPECTALK_HELP.txt src/font_alt.bin overlay/overlay_api.h overlay/config_keys.h overlay/xfs_write_ovl.asm overlay/xfs_unlink_ovl.asm overlay/esx_write_ovl.asm overlay/storage_stream_ovl.asm \
+             overlay/overlay_entry2.asm overlay/earth_about_render.asm overlay/earth_delta_codec.inc \
+             tools/bpe_build.py tools/bpe_compress.py tools/cmd_table.py tools/msg_catalog.py tools/wire_earth.py tools/mockup_wireframe.py tools/about_earth_polish.py \
+             overlay/overlay_entry11.asm overlay/wire_about_render.asm overlay/wire_about_core.asm \
              release/about_earth/earth_frame0.compact.bin \
              release/about_earth/earth_frame_deltas.bin \
              release/about_earth/earth_attr0.compact4.bin \
              release/about_earth/earth_attr_deltas.compact4.bin \
              release/about_earth/earth_logo.bin \
              tools/gen_whatsnew.py release/logo.png release/changes.txt release/version.txt
+ifneq ($(filter classic classic48 classic128,$(PLATFORM)),)
+BPE_INPUTS += include/memory_map.inc
+ifneq ($(filter classic classic48,$(PLATFORM)),)
+BPE_INPUTS += tools/dmc_dat_layout.py
+endif
+endif
 ZORG        = 24000
 STACK_SIZE  = 512
+# Value of one include/memory_map.inc constant, read when a recipe expands it.
+mm = $(shell sed -n 's/^defc $(1) *= *\$$\([0-9A-Fa-f]*\).*/0x\1/p' include/memory_map.inc)
 BSS_RING_GUARD ?= 96
 BSS_RING_WARN  ?= 128
 
 MAX_ALLOCS_PER_NODE ?= 200000
+RTC_DIAG ?= 0
+RTC_DIAG_HOST ?= 127.0.0.1
+ifeq ($(RTC_DIAG),1)
+ifneq ($(PLATFORM),next)
+$(error RTC_DIAG=1 requires PLATFORM=next)
+endif
+TARGET_FLAGS += -DSPECTALK_RTC_DIAG -Ca-DSPECTALK_RTC_DIAG
+TARGET_ASM_FLAGS += -DSPECTALK_RTC_DIAG
+endif
 MAX_ALLOC_CFLAGS = --max-allocs-per-node$(MAX_ALLOCS_PER_NODE)
 EXTRA_CFLAGS ?=
 BUILD_PROFILE ?= NORMAL
 EVIDENCE ?= 0
 ifeq ($(EVIDENCE),1)
 ZCC_EVIDENCE_FLAGS = -s --list --lstcwd
-Z80ASM_EVIDENCE_FLAGS = -s -l
+Z80ASM_EVIDENCE_FLAGS = -s -l -m
 else
 ZCC_EVIDENCE_FLAGS =
 Z80ASM_EVIDENCE_FLAGS =
@@ -200,6 +246,11 @@ endef
 # ------------------------------------------------------------
 # Default pipeline
 # ------------------------------------------------------------
+ifeq ($(PLATFORM),next)
+# The TAP pipeline below has no NEX step: PLATFORM=next (also through `make evidence`)
+# must take the native pipeline, or it would report success without a NEX.
+all: next-all
+else
 all:
 	@status=0; \
 	if [ "$(SKIP_CHECK)" != "1" ]; then $(MAKE) --no-print-directory check || status=$$?; fi; \
@@ -209,6 +260,7 @@ all:
 	if [ "$$status" -eq 0 ]; then $(MAKE) --no-print-directory trim overlay info || status=$$?; fi; \
 	$(MAKE) --no-print-directory restore_bpe || exit $$?; \
 	exit $$status
+endif
 
 help:
 	$(call HR)
@@ -218,6 +270,8 @@ help:
 	@printf "  make check      - Preflight dependency checks\n"
 	@printf "  make clean      - Remove build artifacts\n"
 	@printf "  make build      - Run BPE prep + build $(TAP) + restore sources\n"
+	@printf "  make classic48  - Classic 48K divMMC build (same as plain make)\n"
+	@printf "  make classic128 - Classic 128K build (128K paging, no divMMC RAM)\n"
 	@printf "  make next       - Build only the native Spectrum Next NEX\n"
 	@printf "  make info       - Report an existing build (read-only)\n"
 	@printf "  make evidence   - Full build plus compiler/assembler evidence\n"
@@ -236,26 +290,34 @@ check: toolchain_guard
 	@mkdir -p $(BUILD_DIR)
 	@sh -c '\
 		fail=0; \
-		for t in zcc z80asm z88dk-appmake z88dk-copt wc sh grep sed head tail cat dd; do \
+		for t in zcc z80asm z88dk-appmake z88dk-copt $(if $(filter next,$(PLATFORM)),z88dk-zx0) wc sh grep sed head tail cat dd; do \
 			command -v "$$t" >/dev/null 2>&1 || { echo "[ERR] Missing tool: $$t"; fail=1; }; \
 		done; \
-		$(PYTHON) -c "import sys; raise SystemExit(sys.version_info < (3, 8))" >/dev/null 2>&1 || { echo "[ERR] Missing usable Python 3: $(PYTHON)"; fail=1; }; \
-		for f in $(C_SOURCES) $(ASM_DEP_SOURCES) $(BPE_INPUTS) overlay/spxn_page_loader.asm tools/gen_whatsnew.py release/logo.png release/changes.txt release/version.txt; do \
+		$(PYTHON) tools/check_build_python.py || { echo "[ERR] Unusable Python build environment: $(PYTHON)"; fail=1; }; \
+		for f in $(C_SOURCES) $(ASM_DEP_SOURCES) $(BPE_INPUTS) overlay/spxn_page_loader.asm tools/gen_whatsnew.py release/logo.png release/next_banner/banner_512x16.png release/changes.txt release/version.txt; do \
 			[ -f "$$f" ] || { echo "[ERR] Missing file: $$f"; fail=1; }; \
 		done; \
 		[ "$$fail" = "0" ] || exit 2; \
 	'
+	@$(PYTHON) tools/test_build_tools.py
 	@$(PYTHON) tools/test_bpe_transaction.py
+	@$(PYTHON) tools/test_help_index.py
 	@$(PYTHON) tools/test_bpe_notification_strings.py
+	@$(PYTHON) tools/test_command_gate_layout.py
 	@$(PYTHON) tools/test_config_keys.py
 	@$(PYTHON) tools/test_network_seam.py
 	@$(PYTHON) tools/test_spectranext_release_blockers.py
 	@$(PYTHON) tools/test_spectranext_audit_followups.py
 	@$(PYTHON) tools/test_clock_seam.py
 	@$(PYTHON) tools/test_earth_packet_bounds.py
+	@$(PYTHON) tools/test_wire_cache_plan.py
+	@$(PYTHON) tools/test_memory_map.py
+	@$(PYTHON) tools/test_next_banner.py
+	@$(PYTHON) tools/test_next_indicator.py
 	@$(PYTHON) tools/test_udp_tx_timeout.py
 	@$(PYTHON) tools/test_transport_integrity.py
 	@$(PYTHON) tools/test_overlay_validation.py
+	@$(PYTHON) tools/test_trim_about_overlay.py
 	@$(PYTHON) tools/test_ui_protocol_validation.py
 	@$(PYTHON) tools/test_rtc_validation.py
 	@$(PYTHON) tools/test_copt_label_safety.py
@@ -301,6 +363,12 @@ bpe:
 	$(MAKE) --no-print-directory restore_bpe || exit $$?; \
 	exit $$status
 
+classic48:
+	@$(MAKE) --no-print-directory PLATFORM=classic48 all
+
+classic128:
+	@$(MAKE) --no-print-directory PLATFORM=classic128 all
+
 spectranext:
 	@$(PYTHON) tools/test_spectranext_driver_contract.py "$(SPXN_DIR)"
 	@$(MAKE) --no-print-directory PLATFORM=spectranext SPXN_DIR="$(SPXN_DIR)" all
@@ -342,7 +410,7 @@ test-spectranext-clock:
 $(BPE_STAMP): $(BPE_INPUTS)
 	$(call STEP,2/4,BPE compression)
 	@rm -f "$(BPE_STAMP)" "$(BPE_STAMP).tmp"
-	@$(PYTHON) tools/bpe_build.py
+	@$(PYTHON) tools/bpe_build.py --platform $(PLATFORM)
 	@printf "ok\n" > "$(BPE_STAMP).tmp"
 	@mv -f "$(BPE_STAMP).tmp" "$(BPE_STAMP)"
 	$(call OK,BPE complete.)
@@ -363,7 +431,7 @@ restore_bpe:
 	@$(PYTHON) tools/bpe_build.py --restore
 	@rm -f "$(BPE_STAMP)" "$(BPE_STAMP).tmp"
 
-$(TAP): $(C_SOURCES) $(ASM_DEP_SOURCES) $(BPE_STAMP)
+$(TAP): $(C_SOURCES) $(ASM_DEP_SOURCES) $(BPE_STAMP) src/spectalk_copt.rul
 	$(call STEP,3/4,Build)
 	@echo "Compiling SpecTalkZX..."
 	@echo "UART mode: $(UART_DESC)"
@@ -382,7 +450,7 @@ $(TAP): $(C_SOURCES) $(ASM_DEP_SOURCES) $(BPE_STAMP)
 	$(call OK,Build complete.)
 	$(call HR)
 
-$(NEXT_RAW_CODE): $(C_SOURCES) $(ASM_DEP_SOURCES) $(BPE_STAMP)
+$(NEXT_RAW_CODE): $(C_SOURCES) $(ASM_DEP_SOURCES) $(BPE_STAMP) src/spectalk_copt.rul
 	$(call STEP,3/4,Native Next resident)
 	@rm -f "$(OUTPUT)" "$(NEXT_RAW_CODE)" "$(OUTPUT)_CODE.bin" "$(MAP)"
 	@build_rc=0; $(NEXT_BUILD_CMD) >"$(LOG)" 2>&1 || build_rc=$$?; \
@@ -403,7 +471,7 @@ $(NEXT_RESIDENT): $(NEXT_RAW_CODE)
 # BSS is zeroed at startup by code_crt_init in spectalk_asm.asm
 # ------------------------------------------------------------
 trim: $(TAP) $(MAP)
-	@sh -c ' \
+	@sh -ec ' \
 	  bss=$$(grep "__data_compiler_tail" $(MAP) | grep -o "\$$[0-9A-Fa-f]*" | head -1 | tr -d "\$$"); \
 	  if [ -z "$$bss" ]; then \
 	    printf "$(C_YEL)[WARN]$(C_RESET) BSS trim skipped (symbol not found in map)\n"; \
@@ -418,9 +486,13 @@ trim: $(TAP) $(MAP)
 	  fi; \
 	  full=$$(wc -c < "$$bin"); \
 	  saved=$$((full - trim)); \
-	  head -c $$trim "$$bin" > $(BUILD_DIR)/trimmed.bin; \
-	  z88dk-appmake +zx -b $(BUILD_DIR)/trimmed.bin --org $(ZORG) --blockname SpecTalkZX --usraddr $(ZORG) -o $(TAP) 2>/dev/null; \
-	  rm -f $(BUILD_DIR)/trimmed.bin; \
+	  trap "rm -f \"$(BUILD_DIR)/trimmed.bin\" \"$(TAP).trimmed.tap\"" 0; \
+	  trap "exit 1" 1 2 15; \
+	  rm -f "$(TAP).trimmed.tap"; \
+	  head -c $$trim "$$bin" > "$(BUILD_DIR)/trimmed.bin"; \
+	  z88dk-appmake +zx -b "$(BUILD_DIR)/trimmed.bin" --org $(ZORG) --blockname SpecTalkZX --usraddr $(ZORG) -o "$(TAP).trimmed.tap" || { status=$$?; echo "[ERR] TAP packaging failed; $(TAP) preserved" >&2; exit $$status; }; \
+	  test -s "$(TAP).trimmed.tap" || { echo "[ERR] TAP packaging produced no data; $(TAP) preserved" >&2; exit 1; }; \
+	  mv -f "$(TAP).trimmed.tap" "$(TAP)"; \
 	  printf "$(C_GRN)[OK]$(C_RESET) BSS trimmed: %d -> %d bytes (-%d bytes of zeros)\n" "$$full" "$$trim" "$$saved"; \
 	'
 	@$(PYTHON) tools/check_memory_layout.py "$(MAP)" --platform "$(PLATFORM)" --bss-guard "$(BSS_RING_GUARD)" --bss-warn "$(BSS_RING_WARN)"
@@ -444,10 +516,16 @@ overlay:
 
 overlay_build: overlay
 
-_overlay_build: $(RESIDENT_TARGET)
+$(BUILD_DIR)/help_index.h: $(BPE_STAMP)
+	@test -s "$@" || $(PYTHON) tools/bpe_build.py --platform $(PLATFORM)
+
+_overlay_build: $(RESIDENT_TARGET) $(BUILD_DIR)/help_index.h
 	$(call STEP,OVL,Building overlay)
+ifeq ($(RTC_DIAG),1)
+	@$(PYTHON) -c 'import ipaddress, pathlib, sys; host=str(ipaddress.IPv4Address(sys.argv[1])); pathlib.Path("build/rtc_diag_host.h").write_text(chr(35)+"define RTC_DIAG_HOST "+chr(34)+host+chr(34)+chr(10))' '$(RTC_DIAG_HOST)'
+endif
 	@rm -f $(BUILD_DIR)/SPECTALK.OVL $(BUILD_DIR)/SPECTALK.FIXED.OVL $(BUILD_DIR)/SPCTLK[1-8].OVL
-	@OVL_ZCC='zcc +z80 -clib=sdcc_iy --no-crt --opt-code-size $(ZCC_EVIDENCE_FLAGS) -Ioverlay'; \
+	@OVL_ZCC='zcc +z80 -clib=sdcc_iy --no-crt -SO3 --opt-code-size --fomit-frame-pointer -custom-copt-rules=src/spectalk_copt.rul $(MAX_ALLOC_CFLAGS) $(ZCC_EVIDENCE_FLAGS) -Ioverlay'; \
 	OVL_ASM='z80asm $(Z80ASM_EVIDENCE_FLAGS)'; \
 	SLOT="$(OVERLAY_LOAD_ADDR)"; \
 	if [ -z "$$SLOT" ]; then SLOT=$$(grep '_ring_buffer ' $(MAP) | sed -n 's/.*= \$$\([0-9A-Fa-f]*\).*/\1/p' | head -1); fi; \
@@ -458,6 +536,7 @@ _overlay_build: $(RESIDENT_TARGET)
 	echo "  overlay_slot = 0x$$SLOT"; \
 	$(PYTHON) tools/gen_overlay_defs.py $(MAP) > $(OVL_DEFS) || exit 1; \
 	echo "  overlay_defs.asm generated"; \
+	$(PYTHON) tools/cmd_table.py --patch $(MAP) $(BUILD_DIR)/SPECTALK.DAT $(BUILD_DIR)/cmd_table.tsv || exit 1; \
 	$$OVL_ASM $(OVL_DEFS) 2>&1 || exit 1; \
 	if [ "$(PLATFORM)" = "spectranext" ]; then \
 		$$OVL_ASM -I$(BUILD_DIR) overlay/spxn_page_loader.asm 2>&1 || exit 1; \
@@ -470,12 +549,23 @@ _overlay_build: $(RESIDENT_TARGET)
 		fi; \
 		printf "$(C_GRN)[OK]$(C_RESET) SPXLOAD.OVL: $$spxload_size bytes (max $(SPXN_BOOTSTRAP_SIZE))\n"; \
 	fi; \
+	if [ "$(PLATFORM)" = "next" ]; then \
+		$(PYTHON) tools/next_banner.py --palette-h $(BUILD_DIR)/next_banner_palette.h \
+			--copper-inc $(BUILD_DIR)/next_copper.inc \
+			--glass-inc $(BUILD_DIR)/next_copper_glass.inc || exit 1; \
+		$(PYTHON) tools/next_indicator.py --header $(BUILD_DIR)/next_indicator.h || exit 1; \
+		echo "  next_banner_palette.h, next_copper.inc, next_indicator.h generated"; \
+	else \
+		$(PYTHON) tools/next_banner.py --ula-header $(BUILD_DIR)/ula_banner.h || exit 1; \
+	fi; \
 	$$OVL_ZCC -c $(OVL_SRC) -o $(BUILD_DIR)/spectalk_ovl.o 2>&1 || exit 1; \
 	echo "  spectalk_ovl.c compiled"; \
+	$$OVL_ZCC -c overlay/theme_msg.c -o $(BUILD_DIR)/theme_msg.o 2>&1 || exit 1; \
+	$$OVL_ASM -I$(BUILD_DIR) overlay/theme_recolour.asm 2>&1 || exit 1; \
 	$$OVL_ASM -I$(BUILD_DIR) $(OVL_ENTRY) 2>&1 || exit 1; \
 	$$OVL_ASM -b -r0x$$SLOT -o=$(OVL_OUT) \
 		overlay/overlay_entry.o \
-		$(BUILD_DIR)/spectalk_ovl.o \
+		$(BUILD_DIR)/spectalk_ovl.o $(BUILD_DIR)/theme_msg.o overlay/theme_recolour.o \
 		$(BUILD_DIR)/overlay_defs.o 2>&1 || exit 1; \
 	ovl_size=$$(wc -c < $(OVL_OUT)); \
 	if [ "$$ovl_size" -gt $(OVERLAY_CAP) ]; then \
@@ -486,7 +576,7 @@ _overlay_build: $(RESIDENT_TARGET)
 	echo "  Building SPCTLK2.OVL..."; \
 	$$OVL_ASM -I$(BUILD_DIR) overlay/overlay_entry2.asm 2>&1 || exit 1; \
 	$$OVL_ASM -I$(BUILD_DIR) -Irelease/about_earth overlay/earth_about_render.asm 2>&1 || exit 1; \
-	$$OVL_ASM -b -r0x$$SLOT -o=$(BUILD_DIR)/SPCTLK2.OVL \
+	$$OVL_ASM -b -m -r0x$$SLOT -o=$(BUILD_DIR)/SPCTLK2.OVL \
 		overlay/overlay_entry2.o \
 		overlay/earth_about_render.o \
 		$(BUILD_DIR)/overlay_defs.o 2>&1 || exit 1; \
@@ -495,16 +585,23 @@ _overlay_build: $(RESIDENT_TARGET)
 		printf "$(C_RED)[ERR]$(C_RESET) SPCTLK2.OVL too large: $$ovl2_size bytes (max $(OVERLAY_CAP))\n"; \
 		exit 1; \
 	fi; \
-	printf "$(C_GRN)[OK]$(C_RESET) SPCTLK2.OVL: $$ovl2_size bytes (max $(OVERLAY_CAP))\n"; \
+	ovl2_ram_size=$$ovl2_size; \
+	if [ "$(PLATFORM)" != "next" ]; then \
+		$(PYTHON) tools/trim_about_overlay.py $(BUILD_DIR)/SPCTLK2.OVL $(BUILD_DIR)/SPCTLK2.map \
+			--base 0x$$SLOT --capacity $(OVERLAY_CAP) || exit 1; \
+		ovl2_size=$$(wc -c < $(BUILD_DIR)/SPCTLK2.OVL); \
+	fi; \
+	printf "$(C_GRN)[OK]$(C_RESET) SPCTLK2.OVL: $$ovl2_size bytes (RAM $$ovl2_ram_size, max $(OVERLAY_CAP))\n"; \
 	echo "  Building SPCTLK3.OVL..."; \
 	$(PYTHON) tools/gen_whatsnew.py 2>&1 || exit 1; \
 	$$OVL_ZCC -c overlay/spectalk_ovl3.c -o $(BUILD_DIR)/spectalk_ovl3.o 2>&1 || exit 1; \
 	$$OVL_ZCC -c overlay/bookmark_store_ovl.c -o $(BUILD_DIR)/bookmark_store_ovl.o 2>&1 || exit 1; \
 	if [ "$(PLATFORM)" != "spectranext" ]; then $$OVL_ASM -I$(BUILD_DIR) overlay/esx_write_ovl.asm 2>&1 || exit 1; fi; \
+	$$OVL_ZCC -c overlay/settings_ovl.c -o $(BUILD_DIR)/settings_ovl.o 2>&1 || exit 1; \
 	$$OVL_ASM -I$(BUILD_DIR) overlay/overlay_entry3.asm 2>&1 || exit 1; \
 	$$OVL_ASM -b -r0x$$SLOT -o=$(BUILD_DIR)/SPCTLK3.OVL \
 		overlay/overlay_entry3.o \
-		$(BUILD_DIR)/spectalk_ovl3.o \
+		$(BUILD_DIR)/spectalk_ovl3.o $(if $(filter spectranext,$(PLATFORM)),$(BUILD_DIR)/settings_ovl.o) \
 		$(if $(filter-out spectranext,$(PLATFORM)),$(BUILD_DIR)/bookmark_store_ovl.o) \
 		$(if $(filter-out spectranext,$(PLATFORM)),overlay/esx_write_ovl.o) \
 		$(BUILD_DIR)/overlay_defs.o 2>&1 || exit 1; \
@@ -518,13 +615,15 @@ _overlay_build: $(RESIDENT_TARGET)
 	$$OVL_ZCC -c overlay/spectalk_ovl4.c -o $(BUILD_DIR)/spectalk_ovl4.o 2>&1 || exit 1; \
 	$$OVL_ASM -I$(BUILD_DIR) overlay/overlay_entry4.asm 2>&1 || exit 1; \
 	if [ "$(PLATFORM)" = "spectranext" ]; then \
-		$$OVL_ASM -I$(BUILD_DIR) overlay/xfs_write_ovl.asm 2>&1 || exit 1; \
+		$$OVL_ASM -I$(BUILD_DIR) -I$(SPXN_DIR) $(addprefix -D,$(SPXN_XFS_DEFS)) overlay/xfs_write_ovl.asm 2>&1 || exit 1; \
+		$$OVL_ASM -I$(BUILD_DIR) -I$(SPXN_DIR) $(addprefix -D,$(SPXN_XFS_DEFS)) overlay/xfs_unlink_ovl.asm 2>&1 || exit 1; \
 	fi; \
 	$$OVL_ASM -b -r0x$$SLOT -o=$(BUILD_DIR)/SPCTLK4.OVL \
 		overlay/overlay_entry4.o \
 		$(BUILD_DIR)/spectalk_ovl4.o \
 		$(if $(filter spectranext,$(PLATFORM)),$(BUILD_DIR)/bookmark_store_ovl.o) \
 		$(if $(filter spectranext,$(PLATFORM)),overlay/xfs_write_ovl.o) \
+		$(if $(filter spectranext,$(PLATFORM)),overlay/xfs_unlink_ovl.o) \
 		$(if $(filter-out spectranext,$(PLATFORM)),overlay/esx_write_ovl.o) \
 		$(BUILD_DIR)/overlay_defs.o 2>&1 || exit 1; \
 	ovl4_size=$$(wc -c < $(BUILD_DIR)/SPCTLK4.OVL); \
@@ -568,7 +667,7 @@ _overlay_build: $(RESIDENT_TARGET)
 	echo "  Building SPCTLK7.OVL..."; \
 	$$OVL_ZCC -c overlay/local_cmds_ovl.c -o $(BUILD_DIR)/local_cmds_ovl.o 2>&1 || exit 1; \
 	$$OVL_ASM -I$(BUILD_DIR) overlay/overlay_entry7.asm 2>&1 || exit 1; \
-	$$OVL_ASM -b -r0x$$SLOT -o=$(BUILD_DIR)/SPCTLK7.OVL \
+	$$OVL_ASM -b -m -r0x$$SLOT -o=$(BUILD_DIR)/SPCTLK7.OVL \
 		overlay/overlay_entry7.o \
 		$(BUILD_DIR)/local_cmds_ovl.o \
 		$(BUILD_DIR)/overlay_defs.o 2>&1 || exit 1; \
@@ -581,9 +680,12 @@ _overlay_build: $(RESIDENT_TARGET)
 	echo "  Building SPCTLK8.OVL..."; \
 	$$OVL_ZCC -c overlay/bookmarks_ovl.c -o $(BUILD_DIR)/bookmarks_ovl.o 2>&1 || exit 1; \
 	$$OVL_ASM -I$(BUILD_DIR) overlay/overlay_entry8.asm 2>&1 || exit 1; \
+	if [ -n "$(filter classic classic48 classic128,$(PLATFORM))" ]; then $$OVL_ZCC -c overlay/classic_esp_ovl.c -o $(BUILD_DIR)/classic_esp_ovl.o 2>&1 || exit 1; $$OVL_ASM -I$(BUILD_DIR) overlay/classic_esp_rx.asm 2>&1 || exit 1; fi; \
 	$$OVL_ASM -b -r0x$$SLOT -o=$(BUILD_DIR)/SPCTLK8.OVL \
 		overlay/overlay_entry8.o \
 		$(BUILD_DIR)/bookmarks_ovl.o \
+		$(if $(filter classic classic48 classic128,$(PLATFORM)),$(BUILD_DIR)/classic_esp_ovl.o overlay/classic_esp_rx.o) \
+		$(if $(filter spectranext,$(PLATFORM)),overlay/xfs_unlink_ovl.o) \
 		$(BUILD_DIR)/overlay_defs.o 2>&1 || exit 1; \
 	ovl8_size=$$(wc -c < $(BUILD_DIR)/SPCTLK8.OVL); \
 	if [ "$$ovl8_size" -gt $(OVERLAY_CAP) ]; then \
@@ -591,6 +693,33 @@ _overlay_build: $(RESIDENT_TARGET)
 		exit 1; \
 	fi; \
 	printf "$(C_GRN)[OK]$(C_RESET) SPCTLK8.OVL: $$ovl8_size bytes (max $(OVERLAY_CAP))\n"; \
+	COLD_SLOT="$$SLOT"; if [ -n "$(filter classic classic48 classic128,$(PLATFORM))" ]; then COLD_SLOT=4000; fi; \
+	for n in 9 10; do \
+		src=config_load_ovl; addr="$$COLD_SLOT"; \
+		if [ "$$n" = 10 ]; then src=inbox_ovl; addr="$$SLOT"; fi; \
+		$$OVL_ZCC -c overlay/$$src.c -o $(BUILD_DIR)/$$src.o 2>&1 || exit 1; \
+		$$OVL_ASM -I$(BUILD_DIR) overlay/overlay_entry$$n.asm 2>&1 || exit 1; \
+		split=; if [ "$(PLATFORM)" = "spectranext" ] && [ "$$n" = 10 ]; then split=overlay/split_ovl.o; $$OVL_ASM overlay/split_ovl.asm 2>&1 || exit 1; fi; \
+		$$OVL_ASM -b -r0x$$addr -o=$(BUILD_DIR)/SPCTLK$$n.OVL overlay/overlay_entry$$n.o $(BUILD_DIR)/$$src.o $$(if [ "$$n" = 10 ] && [ "$(PLATFORM)" != "spectranext" ]; then echo $(BUILD_DIR)/settings_ovl.o; fi) $$split $(BUILD_DIR)/overlay_defs.o 2>&1 || exit 1; \
+		size=$$(wc -c < $(BUILD_DIR)/SPCTLK$$n.OVL); \
+		if [ "$$size" -gt $(OVERLAY_CAP) ]; then echo "Overlay $$n too large: $$size"; exit 1; fi; \
+		if [ "$(PLATFORM)" = "spectranext" ] && [ "$$n" = 10 ] && [ "$$size" -gt $$(($(call mm,MM_SPXN_INBOX_BUF) - $(call mm,MM_SPXN_PAGE_B))) ]; then echo "Inbox code overlaps its RAM data"; exit 1; fi; \
+		echo "  SPCTLK$$n.OVL: $$size bytes"; \
+	done; \
+	ovl9_size=$$(wc -c < $(BUILD_DIR)/SPCTLK9.OVL); ovl10_size=$$(wc -c < $(BUILD_DIR)/SPCTLK10.OVL); \
+	if [ "$(PLATFORM)" != "next" ]; then \
+		echo "  Building SPCTLK11.OVL (wire About)..."; \
+		$$OVL_ZCC -c overlay/startup_status.c -o $(BUILD_DIR)/startup_status.o 2>&1 || exit 1; \
+		if [ -n "$(filter classic classic48 classic128,$(PLATFORM))" ]; then $$OVL_ZCC -c overlay/startup_header.c -o $(BUILD_DIR)/startup_header.o 2>&1 || exit 1; fi; \
+		$$OVL_ASM -I$(BUILD_DIR) overlay/overlay_entry11.asm 2>&1 || exit 1; \
+		$$OVL_ASM -I$(BUILD_DIR) -Irelease/about_earth overlay/wire_about_render.asm 2>&1 || exit 1; \
+		$$OVL_ASM -b -m -r0x$$SLOT -o=$(BUILD_DIR)/SPCTLK11.OVL \
+			overlay/overlay_entry11.o $(BUILD_DIR)/startup_status.o $(if $(filter classic classic48 classic128,$(PLATFORM)),$(BUILD_DIR)/startup_header.o) overlay/wire_about_render.o $(BUILD_DIR)/overlay_defs.o 2>&1 || exit 1; \
+		$(PYTHON) tools/trim_about_overlay.py $(BUILD_DIR)/SPCTLK11.OVL $(BUILD_DIR)/SPCTLK11.map \
+			--base 0x$$SLOT --capacity $(OVERLAY_CAP) || exit 1; \
+		ovl11_size=$$(wc -c < $(BUILD_DIR)/SPCTLK11.OVL); \
+		echo "  SPCTLK11.OVL: $$ovl11_size bytes"; \
+	fi; \
 	echo "  Packing SPECTALK.OVL atlas..."; \
 	dd if=$(BUILD_DIR)/SPCTLK1.OVL of=$(BUILD_DIR)/SPECTALK.FIXED.OVL bs=$(OVERLAY_CAP) conv=sync 2>/dev/null; \
 	dd if=$(BUILD_DIR)/SPCTLK2.OVL of=$(BUILD_DIR)/SPECTALK.FIXED.OVL bs=$(OVERLAY_CAP) conv=sync seek=1 2>/dev/null; \
@@ -600,14 +729,23 @@ _overlay_build: $(RESIDENT_TARGET)
 	dd if=$(BUILD_DIR)/SPCTLK6.OVL of=$(BUILD_DIR)/SPECTALK.FIXED.OVL bs=$(OVERLAY_CAP) conv=sync seek=5 2>/dev/null; \
 	dd if=$(BUILD_DIR)/SPCTLK7.OVL of=$(BUILD_DIR)/SPECTALK.FIXED.OVL bs=$(OVERLAY_CAP) conv=sync seek=6 2>/dev/null; \
 	dd if=$(BUILD_DIR)/SPCTLK8.OVL of=$(BUILD_DIR)/SPECTALK.FIXED.OVL bs=$(OVERLAY_CAP) conv=sync seek=7 2>/dev/null; \
+	dd if=$(BUILD_DIR)/SPCTLK9.OVL of=$(BUILD_DIR)/SPECTALK.FIXED.OVL bs=$(OVERLAY_CAP) conv=sync seek=8 2>/dev/null; \
+	dd if=$(BUILD_DIR)/SPCTLK10.OVL of=$(BUILD_DIR)/SPECTALK.FIXED.OVL bs=$(OVERLAY_CAP) conv=sync seek=9 2>/dev/null; \
+	extra_size=; \
+	if [ "$(PLATFORM)" != "next" ]; then \
+		dd if=$(BUILD_DIR)/SPCTLK11.OVL of=$(BUILD_DIR)/SPECTALK.FIXED.OVL bs=$(OVERLAY_CAP) conv=sync seek=10 2>/dev/null; \
+		extra_size=,$$ovl11_size; \
+	fi; \
 	$(PYTHON) tools/overlay_atlas_probe.py \
 		--packed $(BUILD_DIR)/SPECTALK.FIXED.OVL \
 		--out $(BUILD_DIR)/SPECTALK.OVL \
 		--block-size $(OVERLAY_CAP) \
+		--slot-base 0x$$SLOT \
+		$(if $(filter classic classic48 classic128,$(PLATFORM)),--ovl9-base 0x4000) \
 		$(if $(filter spectranext,$(PLATFORM)),--prefix $(BUILD_DIR)/SPXLOAD.OVL --prefix-size $(SPXN_BOOTSTRAP_SIZE)) \
-		--sizes "$$ovl_size,$$ovl2_size,$$ovl3_size,$$ovl4_size,$$ovl5_size,$$ovl6_size,$$ovl7_size,$$ovl8_size" || exit 1; \
+		--sizes "$$ovl_size,$$ovl2_size,$$ovl3_size,$$ovl4_size,$$ovl5_size,$$ovl6_size,$$ovl7_size,$$ovl8_size,$$ovl9_size,$$ovl10_size$$extra_size" || exit 1; \
 	printf "$(C_GRN)[OK]$(C_RESET) SPECTALK.OVL: $$(wc -c < $(BUILD_DIR)/SPECTALK.OVL) bytes (STOA atlas)\n"; \
-	rm -f $(BUILD_DIR)/SPCTLK[1-8].OVL $(BUILD_DIR)/SPXLOAD.OVL $(BUILD_DIR)/SPECTALK.FIXED.OVL; \
+	rm -f $(BUILD_DIR)/SPCTLK[1-9].OVL $(BUILD_DIR)/SPCTLK10.OVL $(BUILD_DIR)/SPCTLK11.OVL $(BUILD_DIR)/SPXLOAD.OVL $(BUILD_DIR)/SPECTALK.FIXED.OVL; \
 	echo "  Cleaning build intermediates..."; \
 	rm -f $(BUILD_DIR)/*.o \
 		$(BUILD_DIR)/SPECTALK $(BUILD_DIR)/SP2.OVL \
@@ -630,11 +768,12 @@ nex-build: overlay_build
 	@$(PYTHON) tools/test_next_nex_image.py --nex "$(NEX)" --map "$(MAP)" \
 		--resident "$(NEXT_RESIDENT)" --ovl "$(BUILD_DIR)/SPECTALK.OVL" \
 		--dat "$(BUILD_DIR)/SPECTALK.DAT" --org $(ZORG)
+	@cp release/about_earth/ZX0-LICENSE.txt "$(BUILD_DIR)/ZX0-LICENSE.txt"
 
 next-info: nex-build
 	@bss=$$(grep "__BSS_END_tail" $(MAP) | grep -o "\$$[0-9A-Fa-f]*" | head -1 | tr -d "\$$"); \
 	printf "NEX: %s bytes\n" "$$(wc -c < "$(NEX)")"; \
-	printf "BSS end: 0x%s; free to ring: %d bytes\n" "$$bss" "$$((0xF500 - 0x$$bss))"; \
+	printf "BSS end: 0x%s; free to ring: %d bytes\n" "$$bss" "$$(($(call mm,MM_RING_BASE) - 0x$$bss))"; \
 	printf "Packed overlay atlas: %s bytes\n" "$$(wc -c < "$(BUILD_DIR)/SPECTALK.OVL")"; \
 	printf "DAT: %s bytes\n" "$$(wc -c < "$(BUILD_DIR)/SPECTALK.DAT")"
 

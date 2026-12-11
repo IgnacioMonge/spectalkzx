@@ -2,6 +2,7 @@
 """Fail-closed source contracts for the Spectranext product adapters."""
 
 import argparse
+import re
 from pathlib import Path
 
 
@@ -29,6 +30,9 @@ def network() -> None:
     assert "NET_SEND_ZERO_BUDGET" in source and "frame_wait();" in source
     ordered(source, "flags = net_poll()", "net_recv(ring_buffer + rb_head")
     assert "SPXN_POLLHUP | SPXN_POLLNVAL" in source
+    assert "net_publish_closed" not in source
+    assert "uint8_t net_take_closed(void)" in source
+    assert "net_take_closed(void)" in header
     assert "uint8_t budget = 4;" in source
     assert "uint8_t budget = 64;" not in source
     assert "net_recv(&byte, 1)" in source
@@ -41,9 +45,7 @@ def network() -> None:
         'const char S_APPDESC[] = "IRC Client for ZX Spectrum";',
         "#endif",
     )
-    assert 'db "SPECTALKZX 1.4.2: IRC CLIENT FOR SPECTRANEXT",0' in text(
-        "overlay/earth_about_render.asm"
-    )
+    assert "ld hl,_S_APPDESC" in text("overlay/earth_about_render.asm")
     assert "AT+" not in source and "uart_" not in source.lower()
     assert "#ifdef SPECTALK_SPECTRANEXT" in header
     assert "asm/divmmc_uart.asm" in makefile
@@ -60,7 +62,37 @@ def storage() -> None:
     makefile = text("Makefile")
     target = makefile.split("ifeq ($(PLATFORM),spectranext)", 1)[1].split("else", 1)[0]
 
-    assert "adapters/xfs_compat.asm" in target
+    # The project aggregate lists driver members unmodified and never turns on
+    # a size gate: fclose and release_keep must stay replace-aware.
+    assert "asm/spxn_xfs_resident.asm" in target
+    assert "adapters/xfs_compat.asm" not in target
+    assert "SPXN_XFS_NO_" not in makefile
+    adapter = text("asm/spxn_xfs_resident.asm")
+    members = re.findall(r'^INCLUDE "lib/xfs_compat/(\w+)\.asm"', adapter, re.M)
+    ordered(adapter, "defc SPXN_AGGREGATE = 1", 'INCLUDE "lib/xfs_compat/common.inc"',
+            'INCLUDE "lib/xfs_compat/close_active.asm"')
+    for first, second in (("open", "open_selected"), ("mkdir", "mkdir_selected"),
+                          ("opendir", "opendir_selected")):
+        assert members.index(second) == members.index(first) + 1, (first, second)
+    for unused in ("fcreate", "fopen_update", "fopen_write_trunc", "frename",
+                   "readdir", "fseek_end"):
+        assert unused not in members, unused
+    # The replace-write transaction and its driver members live in SPCTLK4.
+    writer = re.findall(r'^INCLUDE "lib/xfs_compat/(\w+)\.asm"',
+                        text("overlay/xfs_write_ovl.asm"), re.M)
+    assert writer == ["freplace", "readdir_fail", "scratch_preserve", "scratch_restore",
+                      "fwrite", "io_fail", "commit", "path_result", "frename", "fseek_end"], writer
+    assert not set(writer) - {"io_fail", "path_result"} & set(members)
+    assert "$(addprefix -D,$(SPXN_XFS_DEFS)) overlay/xfs_write_ovl.asm" in makefile
+    # Delete is linked into its two callers, SPCTLK4 and SPCTLK8.
+    unlink = re.findall(r'^INCLUDE "lib/xfs_compat/(\w+)\.asm"',
+                        text("overlay/xfs_unlink_ovl.asm"), re.M)
+    assert unlink == ["funlink", "unlink_close_fail", "unlink_fail"], unlink
+    assert "PUBLIC xfs_unlink_close_fail" in text("overlay/xfs_unlink_ovl.asm")
+    ordered(text("overlay/xfs_write_ovl.asm"), "defc SPXN_LIB_MEMBER = 1",
+            'INCLUDE "lib/xfs_compat/frename.asm"')
+    assert not set(unlink) & set(members)
+    assert makefile.count("$(if $(filter spectranext,$(PLATFORM)),overlay/xfs_unlink_ovl.o)") == 2
     assert "SPXN_XFS_STATE_BASE=0x5B80" in target
     assert "SPXN_XFS_DIR_SCRATCH=0x5CB6" in target
     assert "SPXN_XFS_SCRATCH_PRESERVE_BASE=0x5CB6" in target
@@ -78,9 +110,10 @@ def storage() -> None:
             "call _spxn_xfs_open_keep", "call _esx_opendir",
             "call _esx_mkdir", "call _esx_opendir", "call _esx_fclose")
     transaction = text("overlay/xfs_write_ovl.asm")
-    ordered(transaction, "call _esx_freplace", "ld (xfs_write_created), a",
-            "call _esx_fwrite", "call _esx_fclose", "call _esx_commit",
-            "call _esx_funlink")
+    ordered(transaction, "call _esx_freplace", "call storage_generate",
+            "call _esx_fclose", "call _esx_commit", "call xfs_write_verify",
+            "call _esx_frename", "call xfs_write_verify")
+    assert "cp 1" in transaction and "cp 2" in transaction
     assert "overlay/xfs_write_ovl.o" in makefile
 
 
@@ -89,8 +122,8 @@ def configuration() -> None:
     assert '"/CFG/SPECTALK.CFG"' in paths
     assert '"/SYS/CONFIG/SPECTALK.CFG"' in paths
     save = text("overlay/spectalk_ovl4.c")
-    assert "esx_replace_write(K_CFG_PRI)" in save
-    assert "if (saved == 2) saved = esx_replace_write(K_CFG_ALT)" in save
+    assert "esx_replace_generated(K_CFG_PRI, cfg_write)" in save
+    assert "if (saved == 2) saved = esx_replace_generated(K_CFG_ALT, cfg_write)" in save
 
     bookmark_store = text("overlay/bookmark_store_ovl.c")
     bookmarks = text("overlay/bookmarks_ovl.c")
@@ -124,7 +157,10 @@ def clock() -> None:
             remainder = (remainder << 1) | ((stamp >> bit) & 1)
             if remainder >= 86400:
                 remainder -= 86400
-        assert remainder == stamp % 86400
+        if not stamp & 0x80000000:
+            remainder = (remainder + 23296) % 86400
+        era_seconds = stamp if stamp & 0x80000000 else stamp + (1 << 32)
+        assert remainder == era_seconds % 86400
     rtc = text("overlay/rtc_seed_ovl.asm")
     udp = text("overlay/overlay_entry6.asm")
     assert "IFDEF SPECTALK_SPECTRANEXT" in rtc

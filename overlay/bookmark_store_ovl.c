@@ -8,6 +8,7 @@
 #define BM_LINE_MAX 256
 #define BM_AUTOLOGIN 0x80
 
+extern uint8_t autoconnect;
 extern uint8_t bookmark_sel;
 extern uint8_t bookmark_active_slot;
 #ifndef SPECTALK_SPECTRANEXT
@@ -91,21 +92,22 @@ static const char *bm_next_field(const char *p, char *dst, uint8_t max) __z88dk_
 {
     (void)p; (void)dst; (void)max;
     __asm
-    push ix
-    ld ix,0
-    add ix,sp
-    ld l,(ix+4)
-    ld h,(ix+5)
-    ld e,(ix+6)
-    ld d,(ix+7)
-    ld b,(ix+8)
+    pop af
+    pop hl
+    pop de
+    dec sp
+    pop bc
+    push af
     dec b
 bm_field_loop:
     ld a,(hl)
-    cp 32
-    jr c,bm_field_end
     cp '|'
     jr z,bm_field_end
+    cp 31
+    jr c,bm_field_end
+    jr nz,bm_field_copy
+    ld a,'|'
+bm_field_copy:
     ld c,a
     ld a,b
     or a
@@ -123,15 +125,8 @@ bm_field_end:
     ld (de),a
     ld a,c
     cp '|'
-    jr nz,bm_field_return
+    ret nz
     inc hl
-bm_field_return:
-    pop ix
-    pop bc
-    pop de
-    pop de
-    inc sp
-    push bc
     ret
     __endasm;
 }
@@ -141,9 +136,10 @@ static void bm_apply_line(const char *p)
     p = bm_next_field(p, irc_server, IRC_SERVER_SIZE);
     p = bm_next_field(p, irc_port, IRC_PORT_SIZE);
     p = bm_next_field(p, irc_pass, IRC_PASS_SIZE);
+    server_pass_pending = 0;
     p = bm_next_field(p, autojoin_channels, SEARCH_PATTERN_SIZE);
     st_copy_n(search_pattern, autojoin_channels, SEARCH_PATTERN_SIZE);
-    if (*p >= 32) {
+    if ((uint8_t)*p >= 31) {
         p = bm_next_field(p, nickserv_nick, AUTH_SERVICE_SIZE);
         p = bm_next_field(p, nickserv_pass, AUTH_COMMAND_SIZE);
         auth_mode = (*p == '2') ? AUTH_LEARNED : AUTH_LEGACY;
@@ -159,11 +155,32 @@ static void bm_apply_line(const char *p)
 #if IRC_SERVER_SIZE + IRC_PORT_SIZE + IRC_PASS_SIZE + SEARCH_PATTERN_SIZE + AUTH_SERVICE_SIZE + AUTH_COMMAND_SIZE + 2 > BM_LINE_MAX
 #error Bookmark record exceeds buffer
 #endif
-static char *bm_put_field(char *p, const char *s) __z88dk_callee
+/* Callee stack: return, destination, source; return the next output byte. */
+static char *bm_put_field(char *p, const char *s) __z88dk_callee __naked
 {
-    while (*s) *p++ = *s++;
-    *p++ = '|';
-    return p;
+    (void)p; (void)s;
+    __asm
+    pop bc
+    pop hl
+    pop de
+    push bc
+bm_put_loop:
+    ld a,(de)
+    inc de
+    or a
+    jr z,bm_put_end
+    cp '|'
+    jr nz,bm_put_copy
+    ld a,31
+bm_put_copy:
+    ld (hl),a
+    inc hl
+    jr bm_put_loop
+bm_put_end:
+    ld (hl),'|'
+    inc hl
+    ret
+    __endasm;
 }
 
 void bookmarks_apply_ovl(void)
@@ -176,12 +193,16 @@ void bookmarks_apply_ovl(void)
         ui_err(bm_error);
         goto fail;
     }
-    if (mode) {
+    if (mode && mode != 3) {
         bookmark_active_slot = (uint8_t)(bookmark_sel + 1);
         if (mode == 2) bookmark_active_slot |= BM_AUTOLOGIN;
         config_dirty = 1;
     } else {
         bm_apply_line(p);
+        if (mode == 3) {
+            autoconnect = 1;
+            autojoin = (bookmark_active_slot & BM_AUTOLOGIN) ? 1 : 0;
+        }
     }
     overlay_slot[0] = 1;
     goto done;
@@ -235,8 +256,10 @@ void bookmarks_delete_store_ovl(void)
         return;
     }
 
+    /* esxDOS 0.8.9 cannot rename a zero-byte file; NUL marks an empty slot. */
+    overlay_slot[0] = 0;
     esx_buf = (uint16_t)overlay_slot;
-    esx_count = 0;
+    esx_count = 1;
     saved = esx_replace_write(bm_path(bookmark_sel));
     if (saved == 2) saved = esx_replace_write(bm_path_alt(bookmark_sel));
     else if (saved == 1) esx_funlink(bm_path_alt(bookmark_sel));

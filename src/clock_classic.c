@@ -9,6 +9,9 @@ static const char S_NTP_POOL[] = ",\"pool.ntp.org\"";
 void classic_clock_init(void) ST_NAKED
 {
     __asm
+#ifndef SPECTALK_NEXT
+    PUBLIC _draw_clock
+#endif
     ld      a, (_sntp_tz)
     cp      TZ_RTC
     ret     z
@@ -44,6 +47,9 @@ classic_clock_init_one_digit:
     call    _ay_uart_send
     ld      hl, _S_NTP_POOL
     call    _uart_send_line
+    ld      a, (_uart_tx_failed)
+    or      a
+    ret     nz
     ld      a, 1
     ld      (_sntp_init_sent), a
     xor     a
@@ -66,6 +72,9 @@ void classic_clock_query(void) ST_NAKED
     ret     nz
     ld      hl, _S_AT_SNTPTIME
     call    _uart_send_line
+    ld      a, (_uart_tx_failed)
+    or      a
+    ret     nz
     ld      a, 1
     ld      (_sntp_waiting), a
     ret

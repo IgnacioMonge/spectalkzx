@@ -84,9 +84,13 @@ def ntp_contract() -> None:
         "!(overlay_slot[NTP_TX_SECONDS] | "
         "overlay_slot[NTP_TX_SECONDS + 1u] | "
         "overlay_slot[NTP_TX_SECONDS + 2u] | "
-        "overlay_slot[NTP_TX_SECONDS + 3u])"
+        "overlay_slot[NTP_TX_SECONDS + 3u] | "
+        "overlay_slot[NTP_TX_SECONDS + 4u] | "
+        "overlay_slot[NTP_TX_SECONDS + 5u] | "
+        "overlay_slot[NTP_TX_SECONDS + 6u] | "
+        "overlay_slot[NTP_TX_SECONDS + 7u])"
     )
-    assert zero_field in normalized, "NTP zero transmit-seconds field is not rejected"
+    assert zero_field in normalized, "NTP zero transmit timestamp is not rejected"
     assert validation_start < decode_start
 
     response_path_contract(fetch)
@@ -104,26 +108,8 @@ def ntp_contract() -> None:
 
 def copt_contract() -> None:
     rules = text("src/spectalk_copt.rul")
-    classic_rules = (
-        (
-            "_S_SP_COLON",
-            "_net_sp_colon",
-        ),
-        (
-            "_S_PRIVMSG",
-            "_net_privmsg",
-        ),
-    )
-    for payload, helper in classic_rules:
-        classic = (
-            f"%0ld%1hl,{payload}\n"
-            "%0call%1_uart_send_string\n"
-            "=\n"
-            f"\tEXTERN {helper}\n"
-            f"%0call%1{helper}"
-        )
-        assert rules.count(classic) == 1, f"Classic copt rule changed or duplicated: {payload}"
-
+    assert "%0call%1_uart_send_string" not in rules, "direct UART must keep RX for its caller"
+    for payload, helper in (("_S_SP_COLON", "_net_sp_colon"), ("_S_PRIVMSG", "_net_privmsg")):
         target = (
             f"%0ld%1hl,{payload}\n"
             "%0call%1_net_send_string\n"
@@ -138,9 +124,8 @@ def copt_contract() -> None:
     assert "_net_privmsg:\n    ld hl, _S_PRIVMSG\n    jp _net_send_string" in asm
 
     header = text("include/spectalk_net.h")
-    target, classic = section(header, "#ifdef SPECTALK_SPECTRANEXT", "#endif") .split("#else", 1)
-    assert "void net_send_string(const char *text)" in target
-    assert "#define net_send_string uart_send_string" in classic
+    assert "void net_send_string(const char *text)" in header
+    assert "#define net_send_string" not in header
 
 
 def frame_wait_contract() -> None:
@@ -192,7 +177,7 @@ def memory_layout_contract() -> None:
     )
     assert platform_arg
     assert set(re.findall(r'"([^"]+)"', platform_arg.group(1))) == {
-        "classic", "next", "spectranext"
+        "classic", "classic48", "classic128", "next", "spectranext"
     }
     assert "missing all Spectranext map symbols was accepted" in layout
 
@@ -231,11 +216,13 @@ def overlay_paging_contract() -> None:
     for token in ("SPXN_BOOTSTRAP_OFFSET EQU OVL_ATLAS_HEADER_LEN",
                   "SPXN_BOOTSTRAP_LOAD_SIZE EQU OVL_ATLAS_HEADER_LEN + SPXN_BOOTSTRAP_SIZE",
                   "call _ring_buffer + SPXN_BOOTSTRAP_OFFSET",
-                  "jr c, ovl_spxn_exec_fail",
+                  "jp c, ovl_spxn_exec_fail",
                   "SPXN_SET_PAGE_B", "call ovl_spxn_pageout"):
         assert token in loader
     bootstrap = text("overlay/spxn_page_loader.asm")
-    for token in ("SPXN_RESERVE_PAGE", "SPXN_STAGE_SIZE      EQU 512",
+    assert "call SPXN_RESERVE_PAGE" in loader
+    assert "SPXN_RESERVE_PAGE" not in bootstrap
+    for token in ("SPXN_STAGE_SIZE      EQU 512",
                   "SPXN_STAGE_BASE      EQU _ring_buffer + SPXN_STAGE_SIZE",
                   "ld hl, SPXN_STAGE_BASE", "call _esx_fread",
                   "ld hl, OVL_CODE_BASE"):
@@ -261,7 +248,8 @@ def overlay_paging_contract() -> None:
         r"IFNDEF SPECTALK_SPECTRANEXT\s+IFNDEF SPECTALK_NEXT\s+ei\s+ENDIF\s+ENDIF",
         earth,
     )) == 2
-    read_check = section(earth, "call DATA_FREAD", "; Packet:")
+    assert "DEFC DATA_PACKET_READ = DATA_FREAD" in earth
+    read_check = section(earth, "call DATA_PACKET_READ", "; Packet:")
     for token in ("IFDEF SPECTALK_SPECTRANEXT", "ld hl, (_esx_result)",
                   "ld de, EARTH_PACKET_SIZE", "sbc hl, de", "ELSE",
                   "ld hl, EARTH_PACKET_SIZE", "sbc hl, bc", "ENDIF"):
@@ -271,7 +259,8 @@ def overlay_paging_contract() -> None:
         assert "st_copy_n((char *)ring_buffer, BM_PATH, sizeof(BM_PATH));" in source
     clock = text("overlay/spectranext_clock_ovl.c")
     staged = clock.index('st_copy_n((char *)ring_buffer, "pool.ntp.org", 16u);')
-    assert staged < clock.index("spxn_resolve((const char *)ring_buffer", staged)
+    assert staged < clock.index("ROM_GETHOSTBYNAME", staged)
+    assert "spxn_resolve(" not in clock
 
 
 def overlay_storage_layout_contract() -> None:
@@ -289,7 +278,8 @@ def overlay_storage_layout_contract() -> None:
         assert token in commands
     entry3 = text("overlay/overlay_entry3.asm")
     entry4 = text("overlay/overlay_entry4.asm")
-    assert "IFDEF SPECTALK_SPECTRANEXT\n    dw 1" in entry3
+    assert "dw 2\n    dw _whatsnew_render, _local_setting_cmd_ovl" in entry3
+    assert "$(filter spectranext,$(PLATFORM)),$(BUILD_DIR)/settings_ovl.o" in ovl3
     assert "IFDEF SPECTALK_SPECTRANEXT\n    dw 4" in entry4
     activate = function_body(commands, "static void bookmark_activate_current(")
     assert "overlay_exec_rx(BOOKMARK_STORE_GROUP, BOOKMARK_APPLY_ENTRY);" in activate

@@ -5,15 +5,19 @@ import argparse
 import re
 from pathlib import Path
 
+from test_memory_map import asm_map
+
+# Fixed addresses and sizes come from include/memory_map.inc.
+MM = asm_map()
+
 
 EXPECTED = {
     "_input_cache_char": 0x5B00,
     "glyph_buffer": 0x5BC0,
-    "plf_left_buf": 0x5BC8,
+    "_net_short_buf": 0x5BC0,
     "plf_attr_val": 0x5BD0,
     "plf_y_val": 0x5BD1,
     "bpe_rstack": 0x5BD3,
-    "_net_short_buf": 0x5BD3,
     "bpe_rsp": 0x5BE3,
     "mpwr_last_space": 0x5BE5,
     "FMT_BUF_ADDR": 0x5BE7,
@@ -24,10 +28,11 @@ EXPECTED = {
     "_pkt_cmd": 0x5BF8,
     "_last_cmd_id": 0x5BFA,
     "_nb_p": 0x5BFE,
-    "_line_buffer": 0x5CB6,
-    "_temp_input": 0x5D36,
-    "_ring_buffer": 0xF500,
-    "_ignore_list": 0xFD00,
+    "_line_buffer": MM["MM_LINE_BUFFER"],
+    "_temp_input": MM["MM_TEMP_INPUT"],
+    "_ring_buffer": MM["MM_RING_BASE"],
+    "_ignore_list": MM["MM_IGNORE_BASE"],
+    "_user_mode": MM["MM_USER_MODE"],
     "TAR__register_sp": 0xFF58,
     "CRT_STACK_SIZE": 0x0200,
     "_friend_nicks": 0xFF58,
@@ -45,14 +50,10 @@ SPECTRANEXT_EXPECTED = {
     "_spxn_xfs_state_end": 0x5B94,
     "_theme_attrs": 0x5B94,
     "_last_pm_nick": 0x5BA8,
-    "cache_scr_base": 0x5BBA,
-    "cache_atr_base": 0x5BBC,
-    "cache_row_y": 0x5BBE,
     "_spxn_xfs_dir_scratch": 0x5CB6,
     "_spxn_xfs_scratch_preserve_base": 0x5CB6,
     "_spxn_xfs_scratch_preserve_size": 128,
     "_spxn_xfs_scratch_preserve_backup": 0x5B00,
-    "_user_mode": 0xFD50,
 }
 
 # The XFS adapter's 256-byte directory scratch intentionally preserves only
@@ -60,7 +61,16 @@ SPECTRANEXT_EXPECTED = {
 # cache, while input_cache_invalidate() remains the caller-owned boundary.
 SPECTRANEXT_PRESERVE_SIZE = 128
 
+CLASSIC_ROW_CACHE = {
+    "cache_scr_base": MM["MM_CLASSIC_ROW_CACHE"],
+    "cache_atr_base": MM["MM_CLASSIC_ROW_CACHE"] + 2,
+    "cache_row_y": MM["MM_CLASSIC_ROW_CACHE"] + 4,
+}
+
 PERSISTENT_SIZES = {
+    "cache_scr_base": 2,
+    "cache_atr_base": 2,
+    "cache_row_y": 1,
     "_notif_buf": 64,
     "_names_friend_pos": 1,
     "_pkt_empty": 1,
@@ -68,11 +78,22 @@ PERSISTENT_SIZES = {
     "_plf_pair_count": 1,
 }
 
-REQUIRED = ("__BSS_END_tail", *EXPECTED, *ALIASES, *PERSISTENT_SIZES)
-MAP_SYMBOLS = (*REQUIRED, *SPECTRANEXT_EXPECTED)
+# Classic 128K overlay cache: the LDIR that pages a bank must run below the
+# banked window and the probe flag must sit inside it; the bounce is the
+# Classic-free Printer Buffer gap between the input cache and render scratch.
+CLASSIC_BANK = ("ovl_bank_ldir", "ovl_bank_ldir_end", "_ovl_bank_ok")
+CLASSIC_BOUNCE = (MM["MM_OVL_BOUNCE"], 64)
+
+# auth_backup keeps and restores these three as one AUTH_LOGIN_SIZE block
+# (include/spectalk_contract.h): AUTH_COMMAND_SIZE 64, AUTH_SERVICE_SIZE 32, 1.
+AUTH_LOGIN = (("_nickserv_pass", 0), ("_nickserv_nick", 64), ("_auth_mode", 96))
+
+REQUIRED = ("__BSS_END_tail", "__data_user_size", *EXPECTED, *ALIASES, *PERSISTENT_SIZES,
+            *(name for name, _ in AUTH_LOGIN))
+MAP_SYMBOLS = (*REQUIRED, *SPECTRANEXT_EXPECTED, *CLASSIC_BANK)
 
 SIZES = {
-    "_ring_buffer": 2048,
+    "_ring_buffer": MM["MM_RING_SIZE"],
     "_ignore_list": 80,
     "_friend_nicks": 90,
     "_away_message": 32,
@@ -103,8 +124,11 @@ def read_symbols(path):
 
 
 def validate(symbols, bss_guard=96, bss_warn=128, platform="classic"):
-    if platform not in ("classic", "next", "spectranext"):
+    if platform not in ("classic", "classic48", "classic128", "next", "spectranext"):
         raise ValueError(f"unsupported platform: {platform}")
+    is_classic48 = platform in ("classic", "classic48")
+    is_classic128 = platform == "classic128"
+    is_classic = is_classic48 or is_classic128
 
     missing = [name for name in REQUIRED if name not in symbols]
     if missing:
@@ -144,12 +168,8 @@ def validate(symbols, bss_guard=96, bss_warn=128, platform="classic"):
                  "XFS state overlaps render scratch"),
                 (symbols["_theme_attrs"] == symbols["_spxn_xfs_state_end"],
                  "Spectranext persistent Printer tail no longer follows XFS state"),
-                (symbols["cache_row_y"] + 1 <= fixed["glyph_buffer"],
+                (symbols["_last_pm_nick"] + 22 <= fixed["glyph_buffer"],
                  "Spectranext persistent Printer tail overlaps render scratch"),
-                (symbols["_user_mode"] == fixed["_ignore_list"] + SIZES["_ignore_list"],
-                 "Spectranext user mode no longer follows ignore storage"),
-                (symbols["_user_mode"] + 6 <= stack_low,
-                 "Spectranext user mode overlaps stack"),
                 (symbols["_spxn_xfs_dir_scratch"] == fixed["_line_buffer"],
                  "XFS directory scratch no longer aliases line/temp input"),
                 (symbols["_spxn_xfs_dir_scratch"] + 256 == fixed["_temp_input"] + 128,
@@ -195,11 +215,36 @@ def validate(symbols, bss_guard=96, bss_warn=128, platform="classic"):
             )
             errors.extend(message for ok, message in checks if not ok)
 
+    if is_classic128:
+        missing_target = [name for name in CLASSIC_BANK if name not in symbols]
+        if missing_target:
+            errors.append("missing Classic 128K map symbols: " + ", ".join(missing_target))
+        else:
+            bounce, bounce_size = CLASSIC_BOUNCE
+            checks = (
+                (symbols["ovl_bank_ldir"] < symbols["ovl_bank_ldir_end"] <= 0xC000,
+                 "128K bank LDIR is not entirely below 0xC000"),
+                (symbols["_ovl_bank_ok"] >= 0xC000,
+                 "128K probe flag is below the banked window"),
+                (fixed["_input_cache_char"] + 128 <= bounce and
+                 bounce + bounce_size <= fixed["glyph_buffer"],
+                 "128K bounce overlaps Printer Buffer owners"),
+            )
+            errors.extend(message for ok, message in checks if not ok)
+    elif is_classic48:
+        leaked = [name for name in CLASSIC_BANK if name in symbols]
+        if leaked:
+            errors.append("unexpected Classic 128K map symbols in 48K build: " + ", ".join(leaked))
+
     persistent_floor = fixed["_rx_line"] + 512
     persistent = sorted((fixed[name], fixed[name] + size, name)
                         for name, size in PERSISTENT_SIZES.items())
     for start, end, name in persistent:
-        if start < persistent_floor or end > bss_end:
+        if is_classic and name in CLASSIC_ROW_CACHE:
+            if (start != CLASSIC_ROW_CACHE[name] or start < fixed["_temp_input"] + 128
+                    or end > 24000):
+                errors.append(f"{name} is outside the Classic row cache")
+        elif start < persistent_floor or end > bss_end:
             errors.append(
                 f"{name}=0x{start:04X}-0x{end - 1:04X} is outside persistent BSS")
     for (_, previous_end, previous_name), (start, _, name) in zip(persistent, persistent[1:]):
@@ -208,17 +253,23 @@ def validate(symbols, bss_guard=96, bss_warn=128, platform="classic"):
 
     checks = (
         (fixed["_input_cache_char"] + 128 <= fixed["glyph_buffer"], "input cache overlaps render scratch"),
-        (fixed["glyph_buffer"] + 7 <= fixed["plf_left_buf"], "glyph scratch overlaps PLF scratch"),
-        (fixed["plf_left_buf"] + 8 <= fixed["plf_attr_val"], "PLF left scratch overlaps attr"),
+        (fixed["glyph_buffer"] + 7 <= fixed["plf_attr_val"], "glyph scratch overlaps PLF scratch"),
         (fixed["plf_attr_val"] + 1 <= fixed["plf_y_val"], "PLF attr overlaps row scratch"),
         (fixed["plf_y_val"] + 1 <= fixed["bpe_rstack"], "PLF row overlaps BPE stack"),
-        (fixed["bpe_rstack"] == fixed["_net_short_buf"] and
-         fixed["_net_short_buf"] + 12 <= fixed["bpe_rstack"] + 16,
-         "net scratch is not contained in BPE stack"),
+        # The status bar is rebuilt inside main_puts (pagination pause), so its
+        # scratch shares the per-glyph buffer and never the pending BPE operands.
+        (fixed["_net_short_buf"] == fixed["glyph_buffer"] and
+         fixed["_net_short_buf"] + 12 <= fixed["plf_attr_val"],
+         "net scratch is not contained in the glyph scratch and its unused tail"),
         (fixed["bpe_rstack"] + 16 <= fixed["bpe_rsp"], "BPE stack overlaps pointer"),
         (fixed["bpe_rsp"] + 2 <= fixed["mpwr_last_space"], "BPE pointer overlaps wrap scratch"),
         (fixed["mpwr_last_space"] + 2 <= fixed["FMT_BUF_ADDR"], "wrap scratch overlaps fmt buffer"),
         (fixed["FMT_BUF_ADDR"] + 8 <= fixed["_pkt_usr"], "fmt buffer overlaps parser state"),
+        # The TAP trim and the NEX resident cut at __data_compiler_tail; data_user links after it.
+        (symbols["__data_user_size"] == 0,
+         "data_user holds bytes beyond the image cut point: use SECTION data_compiler"),
+        (all(symbols[name] == symbols["_nickserv_pass"] + offset for name, offset in AUTH_LOGIN),
+         "nickserv_pass, nickserv_nick and auth_mode are no longer the block auth_backup copies"),
         (fixed["_nb_p"] + 2 <= 0x5C00, "parser state exceeds Printer Buffer"),
         (fixed["_line_buffer"] >= 0x5CB6, "line buffer overlaps ROM system variables"),
         (fixed["_line_buffer"] + 128 <= fixed["_temp_input"], "line buffer overlaps temp input"),
@@ -228,6 +279,9 @@ def validate(symbols, bss_guard=96, bss_warn=128, platform="classic"):
         (fixed["_overlay_slot"] + 512 <= bss_end, "overlay slot exceeds linked BSS"),
         (gap >= bss_guard, f"BSS/ring gap {gap}B < required {bss_guard}B"),
         (ring + SIZES["_ring_buffer"] <= ignore, "ring overlaps ignore list"),
+        (fixed["_user_mode"] == ignore + SIZES["_ignore_list"],
+         "user mode no longer follows ignore storage"),
+        (fixed["_user_mode"] + 6 <= stack_low, "user mode overlaps stack"),
         (ignore + SIZES["_ignore_list"] <= stack_low, "ignore list overlaps stack"),
         (stack_low >= 0, "stack low address underflows"),
         (stack_top <= friend, "stack overlaps friend_nicks"),
@@ -255,6 +309,9 @@ def validate(symbols, bss_guard=96, bss_warn=128, platform="classic"):
 
 def self_test():
     persistent = {
+        "cache_scr_base": 0xEA44,
+        "cache_atr_base": 0xEA46,
+        "cache_row_y": 0xEA48,
         "_notif_buf": 0xEA00,
         "_names_friend_pos": 0xEA40,
         "_pkt_empty": 0xEA41,
@@ -263,14 +320,51 @@ def self_test():
     }
     symbols = {
         "__BSS_END_tail": 0xEF4A,
+        "__data_user_size": 0,
         **EXPECTED,
         "_rx_line": 0xE800,
         "_overlay_slot": 0xE800,
         **persistent,
+        **{name: 0xED11 + offset for name, offset in AUTH_LOGIN},
     }
-    validate(symbols, platform="classic")
-    validate(symbols, platform="next")
-    target_symbols = {**symbols, **SPECTRANEXT_EXPECTED}
+    classic_bank = {**CLASSIC_ROW_CACHE, "ovl_bank_ldir": 0x5E66, "ovl_bank_ldir_end": 0x5E73,
+                    "_ovl_bank_ok": 0xEF00}
+    validate({**symbols, **CLASSIC_ROW_CACHE}, platform="classic")
+    validate({**symbols, **CLASSIC_ROW_CACHE}, platform="classic48")
+    validate({**symbols, **classic_bank}, platform="classic128")
+    for name, value in (("ovl_bank_ldir_end", 0xC001), ("_ovl_bank_ok", 0xBFFF),
+                        ("cache_row_y", 24000), ("cache_scr_base", 0x5DB5)):
+        try:
+            validate({**symbols, **classic_bank, name: value}, platform="classic128")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Classic 128K mutation was accepted: {name}")
+    # Bytes past the image cut point, the status scratch back on the BPE stack,
+    # and a variable linked into the middle of the login block.
+    for name, value in (("__data_user_size", 1), ("_net_short_buf", EXPECTED["bpe_rstack"]),
+                        ("_auth_mode", 0xED11 + 97)):
+        try:
+            validate({**symbols, **classic_bank, name: value}, platform="classic128")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"layout mutation was accepted: {name}")
+    try:
+        validate(symbols, platform="classic128")
+    except ValueError as error:
+        assert str(error).startswith("missing Classic 128K map symbols:"), error
+    else:
+        raise AssertionError("missing Classic 128K map symbols were accepted")
+    try:
+        validate({**symbols, **classic_bank}, platform="classic48")
+    except ValueError as error:
+        assert str(error).startswith("unexpected Classic 128K map symbols in 48K build:"), error
+    else:
+        raise AssertionError("Classic 128K map symbols were accepted in classic48")
+    symbols.update(classic_bank)
+    validate({**symbols, **persistent}, platform="next")
+    target_symbols = {**symbols, **persistent, **SPECTRANEXT_EXPECTED}
     validate(target_symbols, platform="spectranext")
     try:
         validate(symbols, platform="spectranext")
@@ -346,7 +440,7 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("map", nargs="?")
-    parser.add_argument("--platform", choices=("classic", "next", "spectranext"), default="classic")
+    parser.add_argument("--platform", choices=("classic", "classic48", "classic128", "next", "spectranext"), default="classic")
     parser.add_argument("--bss-guard", type=lambda value: int(value, 0), default=96)
     parser.add_argument("--bss-warn", type=lambda value: int(value, 0), default=128)
     parser.add_argument("--self-test", action="store_true")

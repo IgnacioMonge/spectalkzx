@@ -9,28 +9,40 @@ ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_IO_COUNTS = {
     "asm/overlay_loader.asm": 9,
-    "asm/spectalk_asm/60_protocol_storage.asm": 20,
+    "asm/spectalk_asm/50_main_output.asm": 4,  # command-page SD/XFS fallback (no RAM copy)
+    "asm/spectalk_asm/60_protocol_storage.asm": 25,
     "asm/spectalk_asm/80_ui_runtime.asm": 1,
     "overlay/bookmark_store_ovl.c": 9,
     "overlay/bookmarks_ovl.c": 5,
-    "overlay/earth_about_render.asm": 8,
+    "overlay/earth_about_render.asm": 12,
+    "overlay/wire_about_core.asm": 3,  # Spectranext rewind and Classic mask/patch seeks
     "overlay/overlay_entry2.asm": 2,
+    "overlay/overlay_entry8.asm": 4,  # Spectranext SRAM catalog
+    "overlay/overlay_entry11.asm": 3,  # Classic divMMC catalog and commands
+    "overlay/overlay_entry9.asm": 8,
     "overlay/esx_write_ovl.asm": 13,
     "overlay/rtc_seed_ovl.asm": 2,
     "overlay/spxn_page_loader.asm": 3,
     "overlay/spectalk_ovl.c": 5,
-    "overlay/spectalk_ovl3.c": 4,
+    "overlay/spectalk_ovl3.c": 7,
     "overlay/spectalk_ovl4.c": 2,
-    "overlay/xfs_write_ovl.asm": 3,
+    "overlay/xfs_write_ovl.asm": 12,
     "src/spectalk.c": 4,
     "src/config_load.c": 3,
+    "src/font_load.c": 4,
+    "src/inbox.c": 1,
+    "src/inbox_storage.c": 8,
 }
 
-C_IO = re.compile(r"\b(?:esx_f(?:open|create|read|write|close|seek_set|unlink|rename)|"
-                  r"esx_replace_write|dat_open|"
-                  r"data_(?:open|fread|close|fseek_set))\s*\(")
-ASM_IO = re.compile(r"\b(?:call|jp)\s+(?:_esx_f(?:open|create|read|write|close|seek_set|unlink|rename)|"
-                    r"data_f(?:read|seek)|_(?:dat_open|ovl_open|resources_release)|"
+C_IO = re.compile(r"\b(?:esx_f(?:open_update|open|create|read|write|close|seek_set|unlink|rename)|"
+                  r"esx_replace_(?:write|generated)|dat_open|resources_open|"
+                  r"data_(?:open|fread|close|fseek_set))\s*\("
+                  r"|\bld\s+hl,\s*_esx_f(?:read|write)\b"
+                  r"|\b(?:call|jp)\s+(?:(?:n?z|n?c),\s*)?"
+                  r"_esx_f(?:open_update|open|create|read|write|close|seek_set|unlink|rename)\b"
+                  r"|\b(?:call|jp)\s+_dat_(?:open|fread|fseek_set)\b")
+ASM_IO = re.compile(r"\b(?:call|jp)\s+(?:_esx_f(?:open_update|open|create|read|write|close|seek_set|unlink|rename)|"
+                    r"data_(?:f(?:read|seek)|packet_read)|_(?:dat_open|ovl_open|resources_release)|"
                     r"_spxn_xfs_(?:(?:open|use|release)_keep|close_active))\b", re.I)
 RST8 = re.compile(r"^\s*rst\s+8\b", re.I | re.M)
 
@@ -54,7 +66,7 @@ def io_inventory():
     observed = {}
     for base in (ROOT / "src", ROOT / "asm", ROOT / "overlay"):
         for path in base.rglob("*"):
-            if path.suffix.lower() not in (".c", ".asm"):
+            if path.suffix.lower() not in (".c", ".asm", ".inc"):
                 continue
             relative = path.relative_to(ROOT).as_posix()
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -105,10 +117,17 @@ def main():
     assert "#define names_friend_buf notif_buf" not in handlers
     names = words(block(handlers,
                         "static void h_numeric_353", "static void h_numeric_321"))
-    assert names.count("if (names_friend_pos >= sizeof(names_friend_buf)) names_friend_pos = 0") == 2
-    assert "if (!overlay_mode && friend_count)" in names
-    assert "names_friend_pos < sizeof(names_friend_buf) - 3" in names
-    assert "names_friend_pos < sizeof(names_friend_buf) - 1" in names
+    assert names.count("if (names_friend_pos >= sizeof(names_friend_buf)) names_friend_pos = 0") == 1
+    names_366 = words(block(handlers, "static void h_numeric_366", "static void h_numeric_321"))
+    assert "if (names_friend_pos >= sizeof(names_friend_buf)) names_friend_pos = 0" in names_366
+    names_353 = words(block(handlers, "static void h_numeric_353", "static void h_numeric_366"))
+    assert names_353.count("names_scan_friends()") == 1
+    friend_scan = words(block(handlers, "static void names_scan_friends", "static void h_numeric_353"))
+    assert "ld a,(_overlay_mode) or a ret nz ld a,(_friend_count) or a ret z" in friend_scan
+    assert "ld a,(_names_friend_pos) cp 47 jr c,nsf_start xor a ld (_names_friend_pos),a" in friend_scan
+    assert "ld a,(_names_friend_pos) or a jr z,nsf_dest cp 44 jr nc,nsf_restore" in friend_scan
+    assert "nsf_copy: ld a,b cp 46 jr nc,nsf_done ld a,(de) or a jr z,nsf_done ld (hl),a" in friend_scan
+    assert "nsf_done: ld (hl),0 ld a,b ld (_names_friend_pos),a" in friend_scan
 
     help_c = source("overlay/spectalk_ovl.c")
     help_io = words(block(help_c, "static void help_load_segment", "static uint8_t load_next_seg"))
@@ -117,25 +136,37 @@ def main():
     assert "data_close(); input_cache_invalidate()" in help_io
     assert "help_io_fail: input_cache_invalidate(); overlay_slot[0] = 0; overlay_mode = 0" in help_io
 
-    whatsnew = words(block(source("overlay/spectalk_ovl3.c"),
+    whatsnew_source = source("overlay/spectalk_ovl3.c")
+    placement = {name: int(value) for name, value in re.findall(
+        r"^#define (MAIN_START|LOGO_ROW|LOGO_COL) (\d+)$", whatsnew_source, re.M)}
+    assert placement == {"MAIN_START": 3, "LOGO_ROW": 7, "LOGO_COL": 1}
+    whatsnew = words(block(whatsnew_source,
                           "static void blit_logo", "void whatsnew_render"))
-    assert "if (!esx_handle) goto finish" in whatsnew
-    assert "if (!data_fseek_set(WN_LOGO_OFFSET)) goto finish_close" in whatsnew
-    assert "finish_close: data_close(); finish: input_cache_invalidate()" in whatsnew
+    assert "call _dat_open" in whatsnew
+    assert "ld a,(_esx_handle) or a jp z,_input_cache_invalidate" in whatsnew
+    assert "ld hl,WN_LOGO_OFFSET" in whatsnew
+    assert "call _dat_fseek_set" in whatsnew and "call _esx_fseek_set" in whatsnew
+    assert "ld a,l or a jr z,ovl3_logo_error" in whatsnew
+    assert "ovl3_logo_error: #ifndef SPECTALK_NEXT call _esx_fclose #endif jp _input_cache_invalidate" in whatsnew
+    assert "#define LOGO_LINES ((20-LOGO_ROW)*8)" in whatsnew_source
+    assert "((LOGO_ROW & 7)<<5))+LOGO_COL" in whatsnew
+    assert "0x5800+LOGO_ROW*32+LOGO_COL" in whatsnew
+    assert "ld a,0 call c,_logo_get ld (hl),a" in whatsnew
 
     whatsnew_render = words(block(source("overlay/spectalk_ovl3.c"),
                                   "void whatsnew_render"))
-    assert "blit_logo(r + 1, 1)" in whatsnew_render
+    assert "blit_logo()" in whatsnew_render
+    assert "uint8_t r = MAIN_START + 3" in whatsnew_render
     assert "text_col = (WN_LOGO_WB + 3) * 2" in whatsnew_render
-    assert "final_attr = 0x43 | (theme_attrs[TATTR_MAIN_BG] & 0x38)" in whatsnew_render
-    assert "print_str64(tr, text_col, p, final_attr)" in whatsnew_render
+    assert "a_chan = theme_attrs[TATTR_MSG_CHAN]" in whatsnew_render
+    assert "print_str64(tr, text_col, p, a_chan)" in whatsnew_render
 
     whatsnew_generator = words(source("tools/gen_whatsnew.py"))
     assert "threshold=160" in whatsnew_generator
 
     config = words(block(source("overlay/spectalk_ovl4.c"), "void save_config_ovl"))
     assert config.count("input_cache_invalidate()") == 1
-    assert "if (saved == 2) saved = esx_replace_write(K_CFG_ALT)" in config
+    assert "if (saved == 2) saved = esx_replace_generated(K_CFG_ALT, cfg_write)" in config
     assert "config_dirty = 0" in config
     assert "done: input_cache_invalidate(); overlay_rx_release()" in config
 
@@ -148,7 +179,8 @@ def main():
     assert "esx_fclose(); input_cache_invalidate()" in store_line
     assert "if (saved == 2) saved = esx_replace_write(bm_path_alt(bookmark_sel))" in store_save
     assert store_save.find("input_cache_invalidate()", store_save.find("esx_replace_write")) >= 0
-    assert "esx_count = 0" in store_delete
+    assert "overlay_slot[0] = 0" in store_delete
+    assert "esx_count = 1" in store_delete
     assert "if (saved == 2) saved = esx_replace_write(bm_path_alt(bookmark_sel))" in store_delete
     assert "esx_funlink(bm_path_alt(bookmark_sel))" in store_delete
 
@@ -168,7 +200,8 @@ def main():
     assert "bookmark_render_list()" in user_cmds
 
     staged = words(source("overlay/esx_write_ovl.asm"))
-    assert "ld hl, (_esx_count) ld a, h or l jr z, storage_write_checked" in staged
+    assert "call storage_generate dec l push af call _esx_fclose" in staged
+    assert "ld hl, (_esx_count) ld a, h or l jr z, storage_chunk_ok" in staged
 
     rtc = source("overlay/rtc_seed_ovl.asm")
     rtc_top = words(block(rtc, "_rtc_seed_ovl:", "; --- esxDOS"))
@@ -182,10 +215,38 @@ def main():
     assert "call _esx_fclose" in earth
     assert "ld (_earth_ready),a jp _input_cache_invalidate" in earth
     assert "_input_cache_invalidate" not in source("overlay/overlay_entry2.asm")
+    preload = words(block(source("overlay/overlay_entry9.asm"), "preload_classic:", "pre_run:"))
+    assert "call pre_run pop iy pop ix jp _input_cache_invalidate ;" in preload
+
+    cmd_close = block(source("asm/spectalk_asm/50_main_output.asm"), "cmd_page_close:", "ld hl, cat_buf")
+    assert re.search(r"^ELSE\s+call _input_cache_invalidate\b", cmd_close, re.M)
 
     loader = words(source("asm/overlay_loader.asm"))
     assert "call _esx_fclose call _input_cache_invalidate" in loader
-    assert "ovl_fail: ld hl, 0 ld (ovl_loaded_len), hl pop ix" in loader
+    # Classic binds the SPECTALK.OVL handle opened at startup; no name lookup.
+    assert "ovl_open: ; Rewind the SPECTALK.OVL handle opened at startup. call _ovl_open" in loader
+    assert "ovl_filename" not in loader
+    storage = words(block(source("asm/spectalk_asm/60_protocol_storage.asm"),
+                          "_resources_open:", "ovl_filename:"))
+    assert storage.startswith("ld hl, ovl_filename call _esx_fopen "
+                              "ld a, (_esx_handle) ld (_ovl_keep), a ld hl, _K_DAT call _esx_fopen")
+    assert ("storage_bind: ld (_esx_handle), a or a ret z ld hl, 0 call _esx_fseek_set "
+            "dec l ret z xor a") in storage
+    close = words(block(source("asm/spectalk_asm/60_protocol_storage.asm"),
+                        "_esx_fclose:", "esx_close_file:"))
+    assert ("ld a, (_esx_handle) or a jr z, esx_close_file ld hl, _dat_keep cp (hl) "
+            "jr z, esx_close_kept inc hl cp (hl) jr nz, esx_close_file esx_close_kept: ld l, 0 ret") in close
+    assert "_dat_keep: defs 1 _ovl_keep: defs 1" in words(source("asm/spectalk_asm/60_protocol_storage.asm"))
+    assert "dat_open(); #else resources_open(); #endif" in words(block(source("src/spectalk.c"),
+                                                                     "Load font + themes", "DAT TRUNCATED"))
+    for failure, preserved in (("ovl_fail:", "ovl_fail_rx_preserved"),
+                               ("ovl_spxn_exec_fail:", "ovl_spxn_fail_rx_preserved")):
+        assert (failure + " ld a, (_overlay_mode) cp 2 jr z, " + preserved +
+                " xor a ld (_overlay_slot), a " + preserved +
+                ": ld hl, 0 ld (ovl_loaded_len), hl pop ix") in loader
+    native_loader = words(source("asm/next_overlay_loader.asm"))
+    assert "next_exec_fail: pop hl call next_exec_leave xor a ld (_overlay_slot), a pop ix" in native_loader
+    assert "ovl_spxn_call_fail: ld a, (_overlay_mode) cp 2 ret z xor a ld (_overlay_slot), a ret" in loader
     assert "call _overlay_exit_full" in loader
     exit_full = words(block(source("asm/spectalk_asm/10_core_helpers.asm"),
                             "_overlay_exit_full:", "; -----------------------------------------------------------------------------"))

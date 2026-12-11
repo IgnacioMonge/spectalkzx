@@ -7,7 +7,8 @@ import argparse
 import re
 from pathlib import Path
 
-from next_earth import FIRST_BANK as EARTH_FIRST_BANK, pack_earth
+from next_banner import BANK_COUNT as BANNER_BANK_COUNT, FIRST_BANK as BANNER_FIRST_BANK, l2_banks
+from next_earth import FIRST_BANK as EARTH_FIRST_BANK, pack_earth_nex
 
 
 HEADER_SIZE = 512
@@ -25,7 +26,8 @@ MAIN_BANKS = ((5, 0x4000), (2, 0x8000), (0, 0xC000))
 OVERLAY_FIRST_BANK = 8
 DAT_FIRST_BANK = 12
 DAT_MAX_SIZE = 2 * BANK_SIZE - 2
-OVERLAY_COUNT = 8
+OVERLAY_COUNT = 10
+EXTRA_OVERLAY_BANK = 41
 
 
 def parse_map(path: Path) -> dict[str, int]:
@@ -128,14 +130,21 @@ def main() -> None:
 
     overlay_banks = list(range(OVERLAY_FIRST_BANK, OVERLAY_FIRST_BANK + 4))
     data_bank_ids = list(range(DAT_FIRST_BANK, DAT_FIRST_BANK + dat_bank_count))
-    earth = pack_earth()
+    earth = pack_earth_nex()
     earth_bank_ids = list(range(EARTH_FIRST_BANK, EARTH_FIRST_BANK + len(earth) // BANK_SIZE))
-    banks = [bank for bank, _ in MAIN_BANKS] + overlay_banks + data_bank_ids + earth_bank_ids
+    banner = l2_banks()
+    banner_bank_ids = list(range(BANNER_FIRST_BANK, BANNER_FIRST_BANK + BANNER_BANK_COUNT))
+    if earth_bank_ids[-1] >= BANNER_FIRST_BANK or banner_bank_ids[-1] >= EXTRA_OVERLAY_BANK:
+        raise SystemExit("Layer 2 banner banks overlap Earth or SPCTLK9/10")
+    banks = ([bank for bank, _ in MAIN_BANKS] + overlay_banks + data_bank_ids + earth_bank_ids
+             + banner_bank_ids + [EXTRA_OVERLAY_BANK])
     image = build_header(banks, pc, sp)
     image.extend(main_memory)
-    image.extend(overlay_pages)
+    image.extend(overlay_pages[:8 * PAGE_SIZE])
     image.extend(dat_banks)
     image.extend(earth)
+    image.extend(banner)
+    image.extend(overlay_pages[8 * PAGE_SIZE:])
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(image)

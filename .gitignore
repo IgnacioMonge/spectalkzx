@@ -1,3 +1,10 @@
+# Local tooling / notes
+.claude/
+.codex-safety/
+AGENTS.md
+CLAUDE.md
+Development/
+
 # Build artifacts
 build/
 SpecTalkZX
@@ -7,7 +14,12 @@ SpecTalkZX.map
 /overlay/*.o
 /overlay/*.lis
 /overlay/*.sym
-tools/__pycache__/
+__pycache__/
+.mex/*.db
 
-# Local-only files
+# Obsolete local asset
 tools/Ikkle 4.ttf
+.aider*
+
+# Left by an interrupted BPE install or restore (tools/bpe_build.py)
+.bpe-restore-*

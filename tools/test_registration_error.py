@@ -6,7 +6,7 @@ import re
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "user_cmds.c"
-CMD_CONNECT = "static void cmd_connect(const char *args) __z88dk_fastcall"
+CMD_CONNECT = "cmd_connect(const char *args) __z88dk_fastcall"
 
 
 ERROR_GUARD = re.compile(

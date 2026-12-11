@@ -3,6 +3,9 @@
  */
 
 #include "overlay_api.h"
+#include <string.h>
+
+extern uint8_t remove_ignore(const char *nick) __z88dk_fastcall;
 
 void ignore_cmd_ovl(void)
 {
@@ -74,10 +77,12 @@ void pass_cmd_ovl(void)
     }
 
     if (st_stricmp(args, "clear") == 0 || st_stricmp(args, "none") == 0) {
+        server_pass_pending = 0;
         irc_pass[0] = '\0';
         msg = "Password cleared";
     } else {
         st_copy_n(irc_pass, args, IRC_PASS_SIZE);
+        server_pass_pending = 1;
         msg = "Password set";
     }
 
@@ -88,98 +93,14 @@ done:
     overlay_rx_release();
 }
 
-static uint8_t set_or_toggle_flag_ovl(uint8_t *flag, const char *label, const char *args) __z88dk_callee
-{
-    if (*args) {
-        if (args[0] == '1' || st_stricmp(args, "on") == 0) *flag = 1;
-        else if (args[0] == '0' || st_stricmp(args, "off") == 0) *flag = 0;
-        else { ui_usage("on|off"); return 0; }
-    } else {
-        *flag = !*flag;
-    }
-    sys_puts_print(label, *flag ? SB_ON : SB_OFF);
-    config_dirty = 1;
-    return 1;
-}
-
-typedef struct {
-    uint8_t *ptr;
-    const char *label;
-} FlagDef;
-
-void local_setting_cmd_ovl(void)
-{
-    uint8_t id = overlay_slot[0];
-    const char *args = (const char *)overlay_slot + 1;
-
-    static const FlagDef flags[] = {
-        { &beep_enabled, "Beep: " },
-        { &keyclick_enabled, "Click: " },
-        { &nick_color_mode, "Nick color: " },
-        { &show_traffic, "Show traffic: " },
-        { &notif_enabled, "Notifications: " },
-        { 0, 0 },
-        { &autoconnect, "Autoconnect: " },
-        { &autojoin, "Autojoin: " },
-        { &show_channel_separators, "Divider: " },
-        { &count_sync_enabled, "Count sync: " }
-    };
-
-    if (id == 5) {
-        if (*args) {
-            if (args[0] == '0' || st_stricmp(args, "off") == 0) show_timestamps = 0;
-            else if (args[0] == '1' || st_stricmp(args, "on") == 0) show_timestamps = 1;
-            else if (args[0] == '2' || st_stricmp(args, "smart") == 0) show_timestamps = 2;
-            else { ui_usage("off|on|smart"); goto done; }
-        } else {
-            if (++show_timestamps > 2) show_timestamps = 0;
-        }
-        if (show_timestamps == 2) {
-            last_ts_hour = 0xFF;
-            last_ts_minute = 0xFF;
-        }
-        sys_puts_print("Timestamps: ", show_timestamps == 0 ? SB_OFF :
-                       show_timestamps == 1 ? SB_ON : SB_SMART);
-        config_dirty = 1;
-    } else if (id <= 9 && flags[id].ptr) {
-        if (!set_or_toggle_flag_ovl(flags[id].ptr, flags[id].label, args)) goto done;
-        if ((uint8_t)(id - 6) < 2) bookmark_active_slot = 0;
-        if (id == 6 && !autoconnect) {
-            autojoin = 0;
-            autojoin_channels[0] = 0;
-            search_pattern[0] = 0;
-        } else if (id == 7) {
-            if (autojoin) {
-                autoconnect = 1;
-            }
-        } else if (id == 8 && !show_channel_separators) {
-            channel_context_next_row = 0;
-            channel_context_pending = 0;
-        } else if (id == 9 && !count_sync_enabled) {
-            count_sync_idle_frames = 0;
-            count_sync_quits = 0;
-        }
-    }
-
-done:
-    overlay_rx_release();
-}
-
 void autoaway_cmd_ovl(void)
 {
     const char *args = (const char *)overlay_slot;
+    const char *prefix;
 
     if (!*args) {
-        set_attr_sys();
-        main_puts(S_AUTOAWAY);
-        main_puts(": ");
-        if (autoaway_minutes) {
-            puts_u8_nolz(autoaway_minutes);
-            main_print(SB_MIN);
-        } else {
-            main_print(SB_OFF);
-        }
-        goto done;
+        prefix = ": ";
+        goto show;
     }
 
     if (*args == '0' || st_stricmp(args, "off") == 0) {
@@ -194,19 +115,25 @@ void autoaway_cmd_ovl(void)
     {
         uint16_t raw = str_to_u16(args);
         if (raw < 1 || raw > 60) {
-            ui_err(SB_RANGE_MINUTES);
+            ui_err("Range: 1-60 minutes (0=off)");
             goto done;
         }
         autoaway_minutes = (uint8_t)raw;
     }
 
     autoaway_counter = 0;
+    config_dirty = 1;
+    prefix = " set to ";
+show:
     set_attr_sys();
     main_puts(S_AUTOAWAY);
-    main_puts(" set to ");
-    puts_u8_nolz(autoaway_minutes);
-    main_print(SB_MIN);
-    config_dirty = 1;
+    main_puts(prefix);
+    if (autoaway_minutes) {
+        puts_u8_nolz(autoaway_minutes);
+        main_print(" min");
+    } else {
+        main_print(SB_OFF);
+    }
 
 done:
     overlay_rx_release();
@@ -218,6 +145,7 @@ void friend_cmd_ovl(void)
     uint8_t i;
     char *fn;
     char *free_fn = 0;
+    const char *prefix;
 
     if (!*args) {
         set_attr_sys();
@@ -234,11 +162,8 @@ void friend_cmd_ovl(void)
             if (st_stricmp(fn, args) == 0) {
                 *fn = '\0';
                 friend_count--;
-                set_attr_sys();
-                main_puts("- ");
-                main_print(args);
-                config_dirty = 1;
-                goto done;
+                prefix = "- ";
+                goto changed;
             }
         } else if (!free_fn) {
             free_fn = fn;
@@ -248,14 +173,18 @@ void friend_cmd_ovl(void)
     if (free_fn) {
         st_copy_n(free_fn, args, IRC_NICK_SIZE);
         friend_count++;
-        set_attr_sys();
-        main_puts("+ ");
-        main_print(args);
-        config_dirty = 1;
-        goto done;
+        prefix = "+ ";
+        goto changed;
     }
 
     ui_err("Max 5 friends");
+    goto done;
+
+changed:
+    set_attr_sys();
+    main_puts(prefix);
+    main_print(args);
+    config_dirty = 1;
 
 done:
     overlay_rx_release();
@@ -265,16 +194,32 @@ done:
 void id_cmd_ovl(void)
 {
     const char *args = (const char *)overlay_slot;
-    const char *pass = *args ? args : nickserv_pass;
+    const char *pass = nickserv_pass;
+    uint8_t mode = auth_mode;
+
     if (*args) {
-        st_copy_n(nickserv_pass, args, IRC_PASS_SIZE);
+        /* The typed text is sent whole as a plain IDENTIFY. It replaces the
+           stored login only when it fits: a cut copy would fail every later
+           automatic identify. Otherwise the stored login stays as it was. */
+        pass = args;
         auth_mode = AUTH_LEGACY;
+        if (st_strlen(args) < AUTH_COMMAND_SIZE) {
+            st_copy_n(nickserv_pass, args, AUTH_COMMAND_SIZE);
+            mode = AUTH_LEGACY;
+        }
     }
-    if (!nickserv_pass[0] || auth_mode == AUTH_PENDING) {
+    if (!*pass || auth_mode == AUTH_PENDING) {
         ui_err("No confirmed password");
     } else {
         send_identify(pass);
-        notify2("Identifying with ", nickserv_nick[0] ? (const char *)nickserv_nick : "NickServ", ATTR_MSG_SYS);
+        notify2("Identifying with ", nickserv_nick[0] ? (const char *)nickserv_nick : S_NICKSERV, ATTR_MSG_SYS);
+    }
+    if (*args && mode == AUTH_PENDING) {
+        /* Too long to keep while a /login waited: the pending login is
+           dropped and the one it replaced comes back, auth_mode included. */
+        memcpy(nickserv_pass, auth_backup, AUTH_LOGIN_SIZE);
+    } else {
+        auth_mode = mode;
     }
     overlay_rx_release();
 }
@@ -286,3 +231,162 @@ void reply_cmd_ovl(void)
     else irc_send_privmsg(last_pm_nick, (const char *)overlay_slot);
     overlay_rx_release();
 }
+
+/* ================================================================
+ * ENTRY 2 — /channels listing
+ * ================================================================ */
+
+void windows_render_ovl(void)
+{
+    uint8_t i, n = 0;
+    uint8_t *ch = channels;
+
+    set_attr_sys();
+    main_puts("Open windows:");
+
+    for (i = 0; i < MAX_CHANNELS; i++, ch += CH_SIZE) {
+        uint8_t f = ch[CH_FLAGS_OFF];
+
+        if (f & CH_FLAG_ACTIVE) {
+            main_putc(' ');
+            if (i == current_channel_idx) main_putc('*');
+
+            main_putc((char)('0' + i));
+            main_putc(':');
+
+            if (f & CH_FLAG_MENTION) {
+                set_attr_priv();
+                main_putc('!');
+            }
+            // Slot 0 carries the query flag but is the Server window.
+            if (i && (f & CH_FLAG_QUERY)) main_putc('@');
+            if (f & CH_FLAG_UNREAD) main_putc('+');
+
+            main_puts(i ? (const char *)ch : S_SERVER);
+
+            if (f & CH_FLAG_MENTION) set_attr_sys();
+            n++;
+        }
+    }
+
+    if (n == 0) main_puts(" (none)");
+    main_newline();
+    overlay_rx_release();
+}
+
+/* ENTRY 7: validate /login and send_private() login candidates. */
+void login_cmd_ovl(void)
+{
+    char *target = (char *)overlay_slot;
+    char *text = split_at_space(target);
+    char *p;
+    uint8_t n;
+    /* A new attempt replaces a pending one, e.g. after a mistyped password. */
+    if (!text || !*target || !*text ||
+        strchr("#&$*+@%~", target[0])) goto bad;
+
+    /* One scan also avoids SDCC's stale-HL fold of consecutive strchr calls. */
+    for (p = target, n = 0; *p; p++)
+        if (++n >= AUTH_SERVICE_SIZE || *p == ',' || *p == ':' || *p == '|') goto bad;
+    for (p = text, n = 0; *p; p++)
+        if (++n >= AUTH_COMMAND_SIZE || *p == '|') goto bad;
+
+    /* The first attempt keeps the login it replaces for a disconnect, or an
+       /id too long to store, to bring back; later ones keep that copy. */
+    if (auth_mode != AUTH_PENDING) memcpy(auth_backup, nickserv_pass, AUTH_LOGIN_SIZE);
+    st_copy_n(nickserv_nick, target, AUTH_SERVICE_SIZE);
+    st_copy_n(nickserv_pass, text, AUTH_COMMAND_SIZE);
+    auth_mode = AUTH_PENDING;
+    autojoin_defer_flags |= AUTOJOIN_IDENT_SENT;
+    if (autojoin) autojoin_defer_flags |= AUTOJOIN_IDENT_WAIT;
+#ifdef SPECTALK_SPECTRANEXT
+    {
+        char cmd[8];
+        st_copy_n(cmd, "PRIVMSG", sizeof(cmd));
+        irc_send_cmd2(cmd, nickserv_nick, nickserv_pass);
+    }
+#else
+    irc_send_cmd2("PRIVMSG", nickserv_nick, nickserv_pass);
+#endif
+    notify("Waiting for login confirmation", ATTR_MSG_SYS);
+    goto done;
+bad:
+    ui_usage("login service command [arguments]");
+done:
+    overlay_rx_release();
+}
+
+#ifdef SPECTALK_NEXT
+#define MAIN_END 19
+#define KEY_BREAK 3
+#define BUFFER_PRESSURE_THRESHOLD (RING_BUFFER_SIZE * 3 / 4)
+#define BUFFER_CRITICAL_MARGIN 128
+#define POST_CANCEL_QUIET_FRAMES 100
+#define HELP_TIMEOUT_FRAMES 4500
+
+/* ENTRY 8: native Next pagination pause offloaded from resident code. */
+void pagination_pause_ovl(void)
+{
+    uint8_t key;
+    uint16_t backlog;
+    uint8_t prev_pressure;
+    uint8_t ui_throttle = 1;
+    uint16_t idle = 0;
+
+    notif_center("- MORE: ANY KEY | BREAK: CANCEL -", ATTR_MSG_SYS);
+
+    while (in_inkey() != 0) { frame_wait(); uart_drain_to_buffer(); }
+    while ((key = in_inkey()) == 0) {
+        frame_wait();
+        /* Unattended, the prompt answers no PING: end it as BREAK does. */
+        if (++idle >= HELP_TIMEOUT_FRAMES) { key = KEY_BREAK; break; }
+        uart_drain_to_buffer();
+
+        prev_pressure = buffer_pressure;
+        backlog = (rb_head - rb_tail) & RING_BUFFER_MASK;
+        buffer_pressure = (backlog > BUFFER_PRESSURE_THRESHOLD) ? 1 : 0;
+
+        if (backlog > (RING_BUFFER_SIZE - BUFFER_CRITICAL_MARGIN)) {
+            search_data_lost = 1;
+            rb_tail = rb_head;
+            rx_pos = 0;
+            rx_overflow = 1;
+            buffer_pressure = 0;
+        }
+
+        if (buffer_pressure != prev_pressure) {
+            if (buffer_pressure == 0 || --ui_throttle == 0) {
+                ui_throttle = 8;
+                draw_status_bar_real();
+            }
+        } else {
+            ui_throttle = 1;
+        }
+    }
+    while (in_inkey() != 0) { frame_wait(); uart_drain_to_buffer(); }
+
+    if (buffer_pressure) {
+        buffer_pressure = 0;
+        draw_status_bar_real();
+    }
+
+    /* Lines dropped unread may have held a server PING: answer it unasked
+       (the sender does nothing offline). */
+    if (key == KEY_BREAK || search_data_lost) irc_send_cmd2("PONG", irc_server, 0);
+
+    if (key == KEY_BREAK) {
+        notif_clear();
+        pagination_cancel_line(search_data_lost ? "Cancelled (incomplete)" : S_CANCELLED);
+        main_line = MAIN_END;
+        main_col = 64;
+        flush_all_rx_buffers();
+        cancel_search_state();
+        post_cancel_quiet = POST_CANCEL_QUIET_FRAMES;
+        return;
+    }
+
+    notif_clear();
+    clear_main();
+    pagination_lines = 0;
+}
+#endif

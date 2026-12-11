@@ -76,9 +76,15 @@ def prove_source_contract():
     assert "ld sp" not in compact
     assert "ssb_" not in compact
     assert "scroll_stack_blit" not in compact
-    assert words("di ld iy, 0x5C3A ld ixl, 7 ei") in compact
-    assert words("ld hl, 0x5060 ld ixl, 8") in compact
-    assert words("ld hl, 0x5A60 ld a, (_current_attr) ld bc, 32 di jp _fast_fill_attr") in compact
+    # The interrupt window opens only while no paged overlay is executing.
+    assert words("""di ld iy, 0x5C3A ld ixl, 7
+        ifdef spectalk_spectranext ld a, (_spxn_rom_held) or a jr nz, smz_no_ei endif
+        ifdef spectalk_next ld a, (_next_overlay_active) or a jr nz, smz_no_ei endif
+        ei smz_no_ei:""") in compact
+    assert words("ld hl, 0x5060 smz_clear19_px:") in compact
+    assert words("inc h ld l, 0x60 bit 3, h jr z, smz_clear19_px") in compact
+    # The empty row must not inherit a highlighted message's paper/BRIGHT.
+    assert words("ld hl, 0x5A60 ld a, (_theme_attrs + 5) di jp fast_fill_32") in compact
     assert sum(words(line) == "ldi" for line in helper.splitlines()) == 16
     for setup in (
         "ld a, 0x40 add a, ixl ld h, a ld d, a ld l, 0x80 ld e, 0x60 ld bc, 128 call smz_copy16n",
@@ -88,7 +94,9 @@ def prove_source_contract():
         "add a, ixl ld h, a sub 8 ld d, a ld l, 0x00 ld e, 0xE0 ld bc, 32 jp smz_copy16n",
     ):
         assert words(setup) in compact
-    assert compact.count("ld bc, 32") == 3
+    # Both row-19 fills go through fast_fill_32; only the cross-third copy sets BC.
+    assert compact.count("ld bc, 32") == 1
+    assert compact.count("fast_fill_32") == 2
 
     preamble = (ROOT / "asm" / "spectalk_asm" / "00_preamble.asm").read_text(encoding="utf-8")
     header = (ROOT / "include" / "spectalk.h").read_text(encoding="utf-8")
@@ -117,7 +125,7 @@ def prove_uart_service_contract():
     # Native Next copies each scroll block with the zxnDMA (4 T per byte), so
     # the whole scroll fits the FIFO budget without draining inside it.
     assert "_net_pump_rx" not in words(scroll)
-    assert words("""ifdef spectalk_next ld bc, ZXN_DMA_PORT ld a, 0x83 out (c), a
+    assert words("""ifdef spectalk_next ld bc, ZXN_DMA_PORT ld a, 0xc3 out (c), a
         ld a, 0x54 out (c), a ld a, 0x02 out (c), a ld a, 0x50 out (c), a
         ld a, 0x02 out (c), a ld a, 0x82 out (c), a endif di""") in words(scroll)
     assert words("""zxn_dma_port equ 0x006b smz_copy16n: push bc ld bc, zxn_dma_port

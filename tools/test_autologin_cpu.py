@@ -19,6 +19,7 @@ AUTH_LEGACY = 0
 AUTH_PENDING = 1
 AUTH_LEARNED = 2
 AUTH_SAVE = 3
+AUTH_SAVE_RETRY = 4
 
 AUTOJOIN_MOTD_DONE = 0x01
 AUTOJOIN_IDENT_WAIT = 0x02
@@ -43,9 +44,19 @@ def overlay_entry(memory, folder, symbols, atlas_id, entry_id):
     offset = int.from_bytes(atlas[pair:pair + 2], "little")
     size = int.from_bytes(atlas[pair + 2:pair + 4], "little")
     base = 0x2000 if target_kind(symbols) != "classic" else symbols["_ring_buffer"]
+    if target_kind(symbols) == "classic" and atlas_id == 8:
+        base = 0x4000
     memory[base:base + size] = atlas[offset:offset + size]
     assert memory[base] > entry_id
     return int.from_bytes(memory[base + 2 + entry_id * 2:base + 4 + entry_id * 2], "little")
+
+
+def xfs_writer_symbols(symbols, folder):
+    """Spectranext links esx_freplace and esx_fwrite into SPCTLK4, their only caller."""
+    if "_esx_freplace" in symbols:
+        return symbols
+    from gen_overlay_defs import parse_map
+    return parse_map(folder / "SPCTLK4.map")
 
 
 def stub(memory, symbols, names, target=0x4300):
@@ -62,7 +73,7 @@ def net_send_block_symbol(symbols):
 
 
 def install_send_capture(memory, symbols, target=0x4300):
-    name = net_send_block_symbol(symbols) or "_ay_uart_send"
+    name = net_send_block_symbol(symbols) or "_net_send_byte"
     assert name in symbols, "artifact lacks a send backend"
     jump(memory, symbols[name], target)
 
@@ -179,7 +190,7 @@ def send_modes(symbols, memory, directory, cpu):
 def login_overlay(symbols, memory, folder, directory, cpu):
     sample = auth_fixture(memory, symbols, mode=AUTH_LEGACY,
                           service="old", payload="oldpass")
-    entry = overlay_entry(sample, folder, symbols, 0, 4)
+    entry = overlay_entry(sample, folder, symbols, 6, 7)
     string(sample, symbols["_overlay_slot"], "Auth@services.test AUTH me secret")
     stub(sample, symbols, UI_STUBS, 0x4320)
     install_send_capture(sample, symbols)
@@ -190,7 +201,7 @@ def login_overlay(symbols, memory, folder, directory, cpu):
     assert result[symbols["_nickserv_nick"]:symbols["_nickserv_nick"] + 20].split(b"\0", 1)[0] == b"Auth@services.test"
     assert result[symbols["_nickserv_pass"]:symbols["_nickserv_pass"] + 64].split(b"\0", 1)[0] == b"AUTH me secret"
     abi(result)
-    print("/login: overlay 1 entry 4 preserves qualified destination and exact payload order")
+    print("/login: overlay 7 entry 7 preserves qualified destination and exact payload order")
 
 
 def login_validation(symbols, memory, folder, directory, cpu):
@@ -206,7 +217,7 @@ def login_validation(symbols, memory, folder, directory, cpu):
     for candidate, label in rejected:
         sample = auth_fixture(memory, symbols, mode=AUTH_LEGACY,
                               service="kept", payload="keptpass")
-        entry = overlay_entry(sample, folder, symbols, 0, 4)
+        entry = overlay_entry(sample, folder, symbols, 6, 7)
         sample[symbols["_config_dirty"]] = 7
         string(sample, symbols["_overlay_slot"], candidate)
         stub(sample, symbols, UI_STUBS, 0x4320)
@@ -223,7 +234,7 @@ def login_validation(symbols, memory, folder, directory, cpu):
     service = "S" * 31
     sample = auth_fixture(memory, symbols, mode=AUTH_LEGACY,
                           service="kept", payload="keptpass")
-    entry = overlay_entry(sample, folder, symbols, 0, 4)
+    entry = overlay_entry(sample, folder, symbols, 6, 7)
     string(sample, symbols["_overlay_slot"], service + " AUTH me secret")
     stub(sample, symbols, UI_STUBS, 0x4320)
     install_send_capture(sample, symbols)
@@ -267,13 +278,13 @@ def id_overlay_long_payload(symbols, memory, folder, directory, cpu):
     print("/id: a 127-character payload is sent in full without truncation")
 
 
-def id_resident_wrapper(symbols, memory, directory, cpu):
+def id_resident_dispatch(symbols, memory, directory, cpu):
     payload = "Y" * 127
     sample = auth_fixture(memory, symbols, mode=AUTH_LEARNED,
                           service="Auth@services.test", payload="stored")
     sample[symbols["_connection_state"]] = 3
     sample[symbols["_rx_pos"]:symbols["_rx_pos"] + 2] = b"\0\0"
-    string(sample, 0x5000, payload)
+    string(sample, 0x5000, "/id " + payload)
     stub(sample, symbols, UI_STUBS, 0x4320)
     jump(sample, symbols["_overlay_exec"], 0x4300)
     if "_net_pump_rx" in symbols:
@@ -290,13 +301,13 @@ def id_resident_wrapper(symbols, memory, directory, cpu):
     ret
 """
     result = execute(sample,
-                     f"xor a\nld ($4200),a\nld hl,$5000\ncall {symbols['_cmd_id']}",
+                     f"xor a\nld ($4200),a\nld hl,$5000\ncall {symbols['_parse_user_input']}",
                      extra, directory, cpu)
-    assert result[0x4200] == 1, "resident /id wrapper did not dispatch overlay entry"
+    assert result[0x4200] == 1, "resident /id parser did not dispatch overlay entry"
     assert result[symbols["_overlay_slot"]:symbols["_overlay_slot"] + 127] == payload.encode()
     assert result[symbols["_overlay_slot"] + 127] == 0
     abi(result)
-    print("Resident /id wrapper: 127-character input reaches overlay_slot intact")
+    print("Resident /id parser: 127-character input reaches overlay_slot intact")
 
 
 def notice_gate(symbols, memory, directory, cpu):
@@ -385,7 +396,7 @@ def login_confirm_before_motd(symbols, memory, folder, directory, cpu):
     sample = auth_fixture(memory, symbols, mode=AUTH_LEGACY,
                           service="old", payload="oldpass")
     sample[symbols["_autojoin"]] = 1
-    entry = overlay_entry(sample, folder, symbols, 0, 4)
+    entry = overlay_entry(sample, folder, symbols, 6, 7)
     string(sample, symbols["_overlay_slot"],
            "Auth@services.test AUTH me secret")
     stub(sample, symbols, UI_STUBS, 0x4320)
@@ -438,17 +449,21 @@ def login_confirm_before_motd(symbols, memory, folder, directory, cpu):
 
 def login_empty_args(symbols, memory, directory, cpu):
     """NULL and empty /login arguments reach the same overlay validation."""
+    # The ASM overlay_exec_rx is callee (it starts LD HL,(_rx_pos)): the stub
+    # must remove its two argument bytes like the real one.
+    callee = memory[symbols["_overlay_exec_rx"]] == 0x2A
+    stub = "ld hl,$4200\ninc (hl)\n" + ("pop hl\npop af\njp (hl)" if callee else "ret")
     for mode in (AUTH_LEGACY, AUTH_PENDING, AUTH_LEARNED):
-        for pointer in (0, 0x5000):
+        for command in ("/login", "/login "):
             sample = auth_fixture(memory, symbols, mode=mode,
                                   service="NiCK", payload="IDENTIFY me secret")
             sample[symbols["_connection_state"]] = 3
             sample[symbols["_config_dirty"]] = 0
-            string(sample, 0x5000, "")
+            string(sample, 0x5000, command)
             string(sample, symbols["_overlay_slot"], "stale")
             jump(sample, symbols["_overlay_exec_rx"], 0x4300)
-            result = execute(sample, f"ld hl,{pointer}\ncall {symbols['_cmd_login']}",
-                             "ld hl,$4200\ninc (hl)\nret", directory, cpu)
+            result = execute(sample, f"ld hl,$5000\ncall {symbols['_parse_user_input']}",
+                             stub, directory, cpu)
             assert result[0x4200] == 1
             assert result[symbols["_overlay_slot"]] == 0
             assert result[symbols["_auth_mode"]] == mode
@@ -461,7 +476,7 @@ def login_pending_guard(symbols, memory, folder, directory, cpu):
     """A new login replaces a pending one (e.g. a mistyped password) and is sent."""
     sample = auth_fixture(memory, symbols, mode=AUTH_PENDING,
                           service="Auth@services.test", payload="AUTH me wrong")
-    entry = overlay_entry(sample, folder, symbols, 0, 4)
+    entry = overlay_entry(sample, folder, symbols, 6, 7)
     string(sample, symbols["_overlay_slot"], "OtherServ IDENTIFY me right")
     stub(sample, symbols, UI_STUBS, 0x4320)
     install_send_capture(sample, symbols)
@@ -503,6 +518,7 @@ def private_login_capture(symbols, memory, directory, cpu):
     pop bc
     pop de
     push bc
+    ld ($4202),de
     ld hl,$4200
     inc (hl)
     ret
@@ -519,6 +535,7 @@ def private_login_capture(symbols, memory, directory, cpu):
         assert result[0x4200] == learned, (target, text, "overlay")
         assert result[0x4201] == (not learned), (target, text, "plain send")
         if learned:
+            assert result[0x4202:0x4204] == bytes((6, 7)), "private login route"
             slot = result[symbols["_overlay_slot"]:symbols["_overlay_slot"] + 64].split(b"\0", 1)[0]
             assert slot == f"{target} {text}".encode(), slot
         abi(result)
@@ -529,10 +546,15 @@ def pending_disconnect(symbols, memory, directory, cpu):
     sample = auth_fixture(memory, symbols, mode=AUTH_PENDING,
                           service="Auth@services.test", payload="AUTH me secret")
     sample[symbols["_config_dirty"]] = 9
+    sample[symbols["_auth_backup"]:symbols["_auth_backup"] + 97] = bytes(97)    # no login before it
     sample[symbols["_disconnecting_in_progress"]] = 0
     close_name = "_net_close" if "_net_close" in symbols else "_classic_net_close"
     jump(sample, symbols[close_name], 0x4320)
     jump(sample, symbols["_notif_cancel_current"], 0x4320)
+    if "_esx_funlink" in symbols or target_kind(symbols) != "spectranext":  # there it is in SPCTLK4/SPCTLK8
+        jump(sample, symbols["_esx_funlink"], 0x4320)
+    jump(sample, symbols["_input_cache_invalidate"], 0x4320)
+    sample[symbols["_inbox"]:symbols["_inbox"] + 3] = bytes((9,4,1))
     result = execute(sample, f"call {symbols['_force_disconnect']}",
                      "ret\n    defs $4320-$,0\n    ret", directory, cpu)
     assert result[symbols["_auth_mode"]] == AUTH_LEGACY
@@ -541,27 +563,18 @@ def pending_disconnect(symbols, memory, directory, cpu):
     assert result[symbols["_autojoin_defer_flags"]] == 0
     assert result[symbols["_config_dirty"]] == 9
     abi(result)
-    print("Disconnect: pending candidate is cleared in RAM without persistence")
+    assert result[symbols["_inbox"]:symbols["_inbox"] + 3] == bytes(3)
+    print("Disconnect: a pending candidate with no login before it leaves none, without persistence")
 
 
-def cfg_roundtrip(symbols, memory, directory, cpu):
-    if target_kind(symbols) == "spectranext":
-        # cfg_apply is private to SPCTLK5; the config-load probe below executes it.
-        return
-    sample = auth_fixture(memory, symbols, mode=AUTH_LEGACY,
-                          service="old", payload="oldpass")
-    string(sample, 0x5000, "authcmd")
-    string(sample, 0x5020, "AUTH me secret")
-    body = f"ld hl,$5020\npush hl\nld hl,$5000\npush hl\ncall {symbols['_cfg_apply']}"
-    string(sample, 0x5060, "nickserv")
-    string(sample, 0x5080, "Auth@services.test")
-    body += f"\nld hl,$5080\npush hl\nld hl,$5060\npush hl\ncall {symbols['_cfg_apply']}"
-    result = execute(sample, body, "ret", directory, cpu)
+def cfg_roundtrip(symbols, memory, folder, directory, cpu):
+    result = load_config_fixture(symbols, memory, folder, directory, cpu,
+        "authcmd=AUTH me secret\nnickserv=Auth@services.test\n")
     assert result[symbols["_auth_mode"]] == AUTH_LEARNED
     assert result[symbols["_nickserv_pass"]:symbols["_nickserv_pass"] + 64].split(b"\0", 1)[0] == b"AUTH me secret"
     assert result[symbols["_nickserv_nick"]:symbols["_nickserv_nick"] + 32].split(b"\0", 1)[0] == b"Auth@services.test"
     abi(result)
-    print("Config: authcmd= payload and qualified nickserv= round-trip through cfg_apply")
+    print("Config: learned auth round-trip through the actual cold loader")
 
 
 def load_config_fixture(symbols, memory, folder, directory, cpu, config):
@@ -592,17 +605,17 @@ def load_config_fixture(symbols, memory, folder, directory, cpu, config):
     ret
 """
     kind = target_kind(symbols)
-    if kind == "classic":
-        body = f"call {symbols['_config_load']}\nld ($4200),hl"
-    else:
-        entry_id = 5 if kind == "next" else 4
-        entry = overlay_entry(sample, folder, symbols, 4, entry_id)
-        body = f"call {entry}"
-    result = execute(sample, body, extra, directory, cpu)
-    if kind == "classic":
-        assert result[0x4200] & 0xFF == 1
-    else:
-        assert result[symbols["_overlay_slot"]] == 1
+    entry = overlay_entry(sample, folder, symbols, 8, 0)
+    origin = 0x4800 if kind == "classic" else 0x4000
+    if origin != 0x4000:
+        for name, address in (("_esx_fopen", 0x4B00), ("_esx_fread", 0x4B80),
+                              ("_esx_fclose", 0x4BE0)):
+            jump(sample, symbols[name], address)
+        extra = extra.replace("$4380", "$4B80").replace("$43E0", "$4BE0")
+    # The close stub returns success, including for callers that check it.
+    extra = extra.rsplit("    ret", 1)[0] + "    ld l,0\n    ret\n"
+    result = execute(sample, f"call {entry}", extra, directory, cpu, origin=origin)
+    assert result[symbols["_overlay_slot"]] == 1
     abi(result)
     return bytearray(result)
 
@@ -633,7 +646,7 @@ def config_load_roundtrip(symbols, memory, folder, directory, cpu):
 
 def serializer_roundtrip(symbols, memory, folder, directory, cpu):
     if target_kind(symbols) == "spectranext":
-        print("Serializer: SP has no esxDOS writer fixture; storage coverage deferred")
+        print("Serializer: esxDOS fixture applies only to Classic/native Next")
         return
     from test_storage_commit_cpu import run_writer
 
@@ -663,6 +676,9 @@ def serializer_roundtrip(symbols, memory, folder, directory, cpu):
 
 def bookmark_config_roundtrip(symbols, memory, folder, directory, cpu):
     """Real config serializer/parser with mocked filesystem calls."""
+    from gen_overlay_defs import parse_map
+    from test_c_to_asm_leaves_cpu import run_memory
+    from test_config_persistence_cpu import Files, ui_hooks
     kind = target_kind(symbols)
     for marker in (0, 1, 129, 128, 0x41, 0xC1):
         sample = auth_fixture(memory, symbols, mode=AUTH_LEARNED)
@@ -672,48 +688,11 @@ def bookmark_config_roundtrip(symbols, memory, folder, directory, cpu):
         sample[symbols["_config_dirty"]] = 1
         sample[symbols["_overlay_mode"]] = 6
         entry = overlay_entry(sample, folder, symbols, 3, 1)
-        stub(sample, symbols, UI_STUBS, 0x43E0)
-        if kind == "spectranext":
-            jump(sample, symbols["_esx_freplace"], 0x4300)
-            jump(sample, symbols["_esx_fwrite"], 0x4340)
-            jump(sample, symbols["_esx_fclose"], 0x4380)
-            extra = f"""\
-    ld a,1
-    ld ({symbols['_esx_handle']}),a
-    ld hl,1
-    ld ({symbols['_esx_result']}),hl
-    ret
-    defs $4340-$,0
-    ld hl,({symbols['_esx_count']})
-    ld ({symbols['_esx_result']}),hl
-    ret
-    defs $4380-$,0
-    ld l,0
-    ret
-    defs $43E0-$,0
-    ret
-"""
-        else:
-            # The staged writer is private to the overlay. Exercise it using
-            # the existing esxDOS firmware fixture, without a resident symbol.
-            from test_storage_commit_cpu import (ALT_MARK, ALT_PRESENT,
-                BAK_MARK, BAK_PRESENT, FAULT, FIRMWARE, ORIG_MARK,
-                ORIG_PRESENT, stub_ui)
-            stub_ui(sample, symbols)
-            jump(sample, 8, 0x4300)
-            for address, value in ((ORIG_PRESENT, 1), (ORIG_MARK, ord("O")),
-                    (ALT_PRESENT, 1), (ALT_MARK, ord("A")), (BAK_PRESENT, 0),
-                    (BAK_MARK, ord("R")), (FAULT, 0)):
-                sample[address] = value
-            if kind == "next":
-                sample[symbols["_next_overlay_active"]] = 1
-                sample[symbols["next_saved_mmu1"]] = 0xFF
-                sample[symbols["next_overlay_page"]] = 0xFF
-            extra = FIRMWARE
-        result = execute(sample, f"call {entry}", extra, directory, cpu)
-        count = int.from_bytes(result[symbols["_esx_count"]:symbols["_esx_count"] + 2], "little")
-        assert 0 < count <= 512, marker
-        data = bytes(result[symbols["_overlay_slot"]:symbols["_overlay_slot"] + count])
+        path = "/CFG/SPECTALK.CFG" if kind == "spectranext" else "/SYS/CONFIG/SPECTALK.CFG"
+        storage = Files(symbols, kind, path)
+        writer = parse_map(folder / "SPCTLK4.map")
+        result = run_memory(sample, entry, hooks=storage.hooks(writer) | ui_hooks(symbols))
+        data = bytes(storage.files[path])
         expected_marker = 0 if marker & 0x40 else marker
         if not marker or marker & 0x40:
             assert b"bookmark=" not in data, (marker, "legacy/visual inference persisted")
@@ -724,7 +703,6 @@ def bookmark_config_roundtrip(symbols, memory, folder, directory, cpu):
         assert result[symbols["_autoconnect"]] == 1
         assert result[symbols["_autojoin"]] == 0
         assert result[symbols["_config_dirty"]] == 0
-        abi(result)
         loaded = load_config_fixture(symbols, memory, folder, directory, cpu, data.decode())
         assert loaded[symbols["_bookmark_active_slot"]] == expected_marker, marker
         assert loaded[symbols["_autoconnect"]] == 1 and loaded[symbols["_autojoin"]] == 0
@@ -785,7 +763,63 @@ def bookmark_apply(symbols, memory, folder, directory, cpu, line, *,
                    directory, cpu)
 
 
+def server_password_scope(symbols, memory, folder, directory, cpu):
+    sample = bytearray(memory)
+    sample[symbols["_connection_state"]] = 1
+    sample[symbols["_irc_nick"]] = 0  # Stop after endpoint selection, before network I/O.
+    string(sample, symbols["_irc_server"], "irc.one.test")
+    string(sample, symbols["_irc_port"], "6667")
+    string(sample, symbols["_irc_pass"], "saved")
+    entry = overlay_entry(sample, folder, symbols, 6, 1)
+    stub(sample, symbols, ("_ui_sys", "_ui_err", "_overlay_rx_release"), 0x4320)
+    jump(sample, symbols["_notify"], 0x4300)
+    jump(sample, symbols["_sys_puts_print"], 0x4310)
+    ui = ("pop bc\npop hl\ninc sp\npush bc\nret\ndefs $4310-$,0\n"
+          "pop bc\npop hl\npop hl\npush bc\nret\ndefs $4320-$,0\nret\n")
+
+    # Each row consumes the actual state left by the preceding command.
+    cases = (
+        ("server", "", "saved", 0),
+        ("server", "IRC.ONE.TEST:6667", "saved", 0),
+        ("pass", "", "saved", 0),
+        ("server", "irc.two.test", "", 0),
+        ("pass", "fresh", "fresh", 1),
+        ("server", "x" * 32, "fresh", 1),
+        ("server", "irc.three.test:123456", "fresh", 1),
+        ("server", "irc.three.test:nope", "fresh", 1),
+        ("server", 'bad"host', "fresh", 1),
+        ("server", "irc.three.test 6667", "fresh", 0),
+        ("server", "", "fresh", 0),
+        ("server", "irc.three.test:6697", "", 0),
+        ("pass", "temporary", "temporary", 1),
+        ("pass", "clear", "", 0),
+        ("server", "x" * 31 + ":65535", "", 0),
+    )
+    for command, arg, expected, pending in cases:
+        if command == "pass":
+            string(sample, symbols["_overlay_slot"], arg)
+            body = f"call {entry}"
+        else:
+            string(sample, 0x5000, arg)
+            body = f"ld hl,{0x5000 if arg else 0}\ncall {symbols['_cmd_connect_retry']}"
+        result = execute(sample, body, ui, directory, cpu)
+        abi(result)
+        if command == "server" and pending:
+            for field, size in (("_irc_server", 32), ("_irc_port", 6)):
+                start = symbols[field]
+                assert result[start:start + size] == sample[start:start + size], (arg, field)
+        start = symbols["_irc_pass"]
+        assert result[start:start + 24].split(b"\0", 1)[0] == expected.encode(), (command, arg)
+        assert result[symbols["_server_pass_pending"]] == pending, (command, arg)
+        sample = bytearray(result[:65536])
+    assert sample[symbols["_irc_server"]:symbols["_irc_server"] + 32] == b"x" * 31 + b"\0"
+    assert sample[symbols["_irc_port"]:symbols["_irc_port"] + 6] == b"65535\0"
+    print("Server PASS: saved endpoint, explicit replacement, host/port changes, invalid input and clear OK")
+
+
 def old_bookmark(symbols, memory, folder, directory, cpu):
+    memory = bytearray(memory)
+    memory[symbols["_server_pass_pending"]] = 1
     line = "irc.other.test|6697|serverpass|#retro\n"
     for mode in (AUTH_LEGACY, AUTH_PENDING, AUTH_LEARNED, AUTH_SAVE):
         result = bookmark_apply(symbols, memory, folder, directory, cpu, line,
@@ -793,6 +827,7 @@ def old_bookmark(symbols, memory, folder, directory, cpu):
         assert result[symbols["_overlay_slot"]] == 1, mode
         assert result[symbols["_auth_mode"]] == AUTH_LEGACY, mode
         assert result[symbols["_auth_profile"]] == 1, mode
+        assert result[symbols["_server_pass_pending"]] == 0, mode
         assert result[symbols["_nickserv_nick"]] == 0, (mode, "inherited service")
         assert result[symbols["_nickserv_pass"]] == 0, (mode, "inherited password")
         for name, value, size in (
@@ -826,6 +861,147 @@ def bookmark_bounds(symbols, memory, folder, directory, cpu):
     assert result[canary + 1:canary + 3] == b"\xA5\x5A"
     abi(result)
     print("Bookmarks: max-width fields truncate at max-1, preserve delimiters, and keep the source canary")
+
+
+def bookmark_pipe_roundtrip(symbols, memory, folder, directory, cpu):
+    fields = (("_irc_server", "irc.test"), ("_irc_port", "6667"),
+              ("_irc_pass", "|server|pass|"), ("_search_pattern", "#|retro,#end|"),
+              ("_nickserv_nick", "|Auth|"), ("_nickserv_pass", "AUTH |a|b||"))
+    # Maximum printable fields keep their exact old encoding; only pipe changes.
+    widest = tuple(zip((name for name, _ in fields),
+                       ("S" * 31, "1" * 5, "|" * 23, "#" + "|" * 62,
+                        "|" * 31, "|" * 63)))
+    plain = tuple((name, value.replace("|", "~")) for name, value in fields)
+    cases = ((fields, AUTH_LEARNED), (plain, AUTH_LEARNED),
+             (widest, AUTH_LEARNED), (plain, AUTH_LEGACY))
+    for values, mode in cases:
+        record = "|".join(value.replace("|", "\x1f") for _, value in values) + f"|{mode}\n"
+        if target_kind(symbols) == "spectranext":
+            seeded = auth_fixture(memory, symbols, mode=mode)
+            seeded[symbols["_bookmark_sel"]] = 0
+            for name, value in values:
+                string(seeded, symbols[name], value)
+            entry = overlay_entry(seeded, folder, symbols, 3, 3)
+            stub(seeded, symbols, UI_STUBS, 0x43E0)
+            writer = xfs_writer_symbols(symbols, folder)
+            jump(seeded, writer["_esx_replace_write"], 0x4300)
+            # Capture the actual write before the success marker replaces byte 0.
+            extra = f"""\
+    ld hl,({symbols['_esx_buf']})
+    ld de,$5400
+    ld bc,({symbols['_esx_count']})
+    ld ($4200),bc
+    ldir
+    ld l,1
+    ret
+    defs $43E0-$,0
+    ret
+"""
+            result = execute(seeded, f"call {entry}", extra, directory, cpu)
+            written = int.from_bytes(result[0x4200:0x4202], "little")
+            assert written == len(record), (values, written)
+            assert result[0x5400:0x5400 + written] == record.encode(), values
+        else:
+            from test_storage_commit_cpu import run_writer
+            seeded = bytearray(memory)
+            seeded[symbols["_auth_mode"]] = mode
+            result = run_writer(symbols, seeded, folder, cpu, (2, 2), 0, directory,
+                                fields=values)
+        count = int.from_bytes(result[symbols["_esx_count"]:symbols["_esx_count"] + 2], "little")
+        encoded = bytes(result[symbols["_overlay_slot"]:symbols["_overlay_slot"] + count])
+        assert count == len(record), (values, count)
+        assert encoded[0] == 1, "bookmark save did not report success"
+        assert encoded[1:] == record.encode()[1:], (values, encoded)
+        abi(result)
+        loaded = bookmark_apply(symbols, memory, folder, directory, cpu, record)
+        for name, value in values:
+            destination = "_autojoin_channels" if name == "_search_pattern" else name
+            assert bytes(loaded[symbols[destination]:]).split(b"\0", 1)[0] == value.encode(), name
+        assert loaded[symbols["_auth_mode"]] == mode
+        abi(loaded)
+    print("Bookmarks: linked writer/reader preserve pipes, maximum fields and existing printable encoding on " + target_kind(symbols))
+
+
+def bookmark_endpoint_inference(symbols, memory, folder, directory, cpu):
+    for host, port, expected in (("IRC.TEST", "6667", 0xC1),
+                                 ("irc.test", "6697", 0),
+                                 ("irc.other", "6667", 0)):
+        sample = auth_fixture(memory, symbols, mode=AUTH_LEARNED)
+        string(sample, symbols["_irc_server"], host)
+        string(sample, symbols["_irc_port"], port)
+        sample[symbols["_bookmark_active_slot"]] = 0
+        sample[symbols["_autoconnect"]] = 1
+        sample[symbols["_autojoin"]] = 1
+        entry = overlay_entry(sample, folder, symbols, 7, 2)
+        for name in ("_clear_zone", "_clear_line", "_print_str64", "_print_char64"):
+            # These UI functions are callee-cleanup; retain their stack behavior.
+            sizes = {"_clear_zone": 3, "_clear_line": 2, "_print_str64": 5,
+                     "_print_char64": 4}
+            jump(sample, symbols[name], 0x4400 + sizes[name] * 16)
+        extra = bookmark_reader(sample, symbols,
+                                "irc.test|6667||#\x1fretro|Auth|AUTH secret|2\n")
+        extra += "    defs $4420-$,0\n"
+        for size in range(2, 6):
+            extra += (f"    defs ${0x4400 + size * 16:04X}-$,0\n"
+                      "    pop hl\n" + "    inc sp\n" * size + "    jp (hl)\n")
+        preserved = {name: bytes(sample[symbols[name]:symbols[name] + size])
+                     for name, size in (("_irc_server", 32), ("_irc_port", 6),
+                                        ("_nickserv_nick", 32), ("_nickserv_pass", 64),
+                                        ("_auth_profile", 1), ("_config_dirty", 1))}
+        result = execute(sample, f"call {entry}", extra, directory, cpu)
+        assert result[symbols["_bookmark_active_slot"]] == expected, (host, port)
+        for name, value in preserved.items():
+            assert result[symbols[name]:symbols[name] + len(value)] == value, name
+        display = bytes(result[symbols["_overlay_slot"]:symbols["_overlay_slot"] + 64])
+        assert b"#|retro\x1fAuth" in display, display
+        abi(result)
+    print("Bookmarks: inferred endpoint compares host case and exact port, preserves live config, displays literal pipes")
+
+
+def bookmark_overlay_failure(symbols, memory, directory, cpu):
+    kind = target_kind(symbols)
+    for key, active, profile in (("s", 1, 4), ("d", 1, 1), ("a", 0, 4)):
+        for stale in (1, 2, 0x81):
+            sample = auth_fixture(memory, symbols, mode=AUTH_LEARNED)
+            sample[symbols["_bookmark_sel"]] = 0
+            sample[symbols["_bookmark_rows"]] = 0x80
+            sample[symbols["_bookmark_active_slot"]] = active
+            sample[symbols["_auth_profile"]] = profile
+            sample[symbols["_overlay_slot"]] = stale
+            sample[symbols["_config_dirty"]] = 0
+            sample[symbols["_overlay_exit_full"]] = 0xC9
+            sample[symbols["_net_pump_rx"]] = 0xC9
+            extra = "    ret\n"
+            if kind == "next":
+                # Keep MMU1 flat, but run the actual corrupt-entry validator.
+                sample[symbols["next_overlay_begin"]] = 0xC9
+                sample[symbols["next_overlay_end_di"]] = 0xC9
+                sample[0x2000:0x2004] = b"\0" * 4
+            else:
+                opener = "_ovl_open"
+                sample[symbols[opener]] = 0xC9
+                sample[symbols["_esx_handle"]] = 0
+                if kind == "spectranext":
+                    # This case fails the file open after startup reserved the
+                    # work page; allocation failures have their own cache tests.
+                    for name in ("_spxn_work_page", "_spxn_overlay_page"):
+                        if name in symbols:
+                            sample[symbols[name]] = 0xC1
+                    sample[symbols["_spxn_page_ready"]] = 1
+                    sample[0x4210] = 0
+                    jump(sample, symbols[opener], 0x4310)
+                    extra += "    defs $4310-$,0\n    ld hl,$4210\n    inc (hl)\n    ret\n"
+            result = execute(sample,
+                             f"ld hl,{ord(key)}\ncall {symbols['_bookmark_selector_key']}",
+                             extra, directory, cpu)
+            if kind == "spectranext":
+                assert result[0x4210] == 1, "file-open failure was not exercised"
+            assert result[symbols["_overlay_slot"]] == 0, (kind, key, stale)
+            assert result[symbols["_bookmark_active_slot"]] == active, key
+            assert result[symbols["_auth_profile"]] == profile, key
+            assert result[symbols["_config_dirty"]] == 0, key
+            abi(result)
+    print("Bookmarks: real loader failure cannot produce S/D/A success from stale scratch on " + kind)
 
 
 def bookmark_activation(symbols, memory, folder, directory, cpu):
@@ -982,7 +1158,7 @@ def bookmark_setting_commands(symbols, memory, folder, directory, cpu):
             sample[symbols["_autojoin"]] = 1
             string(sample, symbols["_autojoin_channels"], "#kept")
             string(sample, symbols["_search_pattern"], "#kept")
-            entry = overlay_entry(sample, folder, symbols, 6, 2)
+            entry = overlay_entry(sample, folder, symbols, 9, 3)
             sample[symbols["_overlay_slot"]] = setting
             string(sample, symbols["_overlay_slot"] + 1, args)
             stub(sample, symbols, UI_STUBS, 0x4320)
@@ -1105,6 +1281,8 @@ def cmd_save_success_routing(symbols, memory, directory, cpu):
     ld ($4205),a
     ld a,({symbols['_bookmark_sel']})
     ld ($4206),a
+    xor a
+    ld ({symbols['_config_dirty']}),a
     ld a,1
     ld ({symbols['_overlay_slot']}),a
     ret
@@ -1154,8 +1332,8 @@ save_fail:
     assert (result[0x4201], result[0x4202], result[0x4203]) == (
         expected_group, expected_entry, 2)
     assert result[symbols["_bookmark_sel"]] == 1
-    assert result[symbols["_auth_mode"]] == AUTH_LEARNED
-    assert result[symbols["_config_dirty"]] == 9
+    assert result[symbols["_auth_mode"]] == AUTH_SAVE_RETRY
+    assert result[symbols["_config_dirty"]] == 1
     assert result[symbols["_search_pattern"]:symbols["_search_pattern"] + 9].split(b"\0", 1)[0] == b"#persist"
     assert result[symbols["_overlay_slot"]] == 0
     assert result[0x4210] == 0, "AUTH_SAVE unexpectedly called channel snapshot"
@@ -1173,7 +1351,7 @@ def main():
         "_parse_irc_message", "_send_identify", "_config_load",
         "_has_esxdos", "_h_motd_done",
         "_ring_buffer", "_bookmark_sel", "_autojoin", "_autojoin_channels",
-        "_ui_err", "_overlay_exec", "_cmd_save", "_cmd_id", "_rx_pos",
+        "_ui_err", "_overlay_exec", "_cmd_save", "_parse_user_input", "_rx_pos",
         "_irc_pass", "_search_pattern", "_bookmark_rows",
         "_bookmark_active_slot", "_autoconnect", "_esx_fopen",
         "_esx_fread", "_esx_fclose", "_esx_buf", "_esx_count", "_esx_result",
@@ -1181,8 +1359,6 @@ def main():
         "_net_pump_rx", "_snapshot_autojoin_channels",
         "_bookmark_selector_key", "_notif_center", "_overlay_mode",
     )
-    if target_kind(symbols) != "spectranext":
-        required += ("_cfg_apply",)
     missing = [name for name in required if name not in symbols]
     assert not missing, "artifact lacks learned-auth symbols: " + ", ".join(missing)
     cpu = "z80n" if "_next_uart_status" in symbols else "z80"
@@ -1196,18 +1372,22 @@ def main():
         login_validation(symbols, memory, args.folder, directory, cpu)
         id_overlay(symbols, memory, args.folder, directory, cpu)
         id_overlay_long_payload(symbols, memory, args.folder, directory, cpu)
-        id_resident_wrapper(symbols, memory, directory, cpu)
+        id_resident_dispatch(symbols, memory, directory, cpu)
         notice_gate(symbols, memory, directory, cpu)
         numeric_900(symbols, memory, directory, cpu)
         motd_replay(symbols, memory, directory, cpu)
         login_confirm_before_motd(symbols, memory, args.folder, directory, cpu)
         pending_disconnect(symbols, memory, directory, cpu)
-        cfg_roundtrip(symbols, memory, directory, cpu)
+        cfg_roundtrip(symbols, memory, args.folder, directory, cpu)
         config_load_roundtrip(symbols, memory, args.folder, directory, cpu)
         serializer_roundtrip(symbols, memory, args.folder, directory, cpu)
         bookmark_config_roundtrip(symbols, memory, args.folder, directory, cpu)
+        server_password_scope(symbols, memory, args.folder, directory, cpu)
         old_bookmark(symbols, memory, args.folder, directory, cpu)
         bookmark_bounds(symbols, memory, args.folder, directory, cpu)
+        bookmark_pipe_roundtrip(symbols, memory, args.folder, directory, cpu)
+        bookmark_endpoint_inference(symbols, memory, args.folder, directory, cpu)
+        bookmark_overlay_failure(symbols, memory, directory, cpu)
         bookmark_activation(symbols, memory, args.folder, directory, cpu)
         bookmark_setting_commands(symbols, memory, args.folder, directory, cpu)
         pending_persistence(symbols, memory, args.folder, directory, cpu)

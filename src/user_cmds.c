@@ -27,37 +27,23 @@ extern uint8_t autoconnect;
 // Config key strings exported to overlays through overlay_defs.
 static const char K_NICK[]     = "nick=";
 static const char K_SERVER[]   = "server=";
-static const char K_PORT[]     = "port=";
 static const char K_PASS[]     = "pass=";
 static const char K_NKPASS[]   = "nickpass=";
-static const char K_AUTOCONN[] = "autoconnect=";
-static const char K_AUTOJOIN[] = "autojoin=";
-static const char K_THEME[]    = "theme=";
 static const char K_AUTOAWAY[] = "autoaway=";
-static const char K_BEEP[]     = "beep=";
-static const char K_CLICK[]    = "click=";
-static const char K_NCOLOR[]   = "nickcolor=";
-static const char K_TRAFFIC[]  = "traffic=";
-static const char K_TS[]       = "timestamps=";
-static const char K_DIVIDER[]  = "divider=";
-static const char K_CHANNELS[] = "channels=";
 static const char K_TOPIC[]    = "TOPIC";
 static const char K_MODE_SP[]  = "MODE ";
+#if defined(SPECTALK_NEXT) || defined(SPECTALK_SPECTRANEXT)
 #ifdef SPECTALK_SPECTRANEXT
 static const char K_CFG_PRI[]  = "/CFG/SPECTALK.CFG";
 #else
 static const char K_CFG_PRI[]  = "/SYS/CONFIG/SPECTALK.CFG";
 #endif
 static const char K_CFG_ALT[]  = "/SYS/SPECTALK.CFG";
+#endif
 static const char K_TZ[]       = "tz=";
-static const char K_TZLAST[]   = "tzlast=";
-static const char K_NOTIF[]    = "notif=";
-static const char K_COUNTSYNC[] = "countsync=";
 static const char K_NICKSERV[] = "nickserv=";
 static const char K_AUTHCMD[] = "authcmd=";
 static const char K_BOOKMARK[] = "bookmark=";
-static const char K_FRIENDS[]  = "friends=";
-static const char K_IGNORES[]  = "ignores=";
 
 // PD1: cut_at_space() removed — split_at_space() does same buffer cut
 
@@ -154,7 +140,14 @@ is_ban_numeric_at_yes:
 }
 #endif
 
-// Generic yes/no prompt with ~5s timeout. Returns 1 on y/Y, 0 on n/N or timeout.
+static void prompt_poll(void)
+{
+    net_frame_wait();
+    if (deferred_wrap_active) deferred_wrap_step();
+    else process_irc_data();
+}
+
+// Generic yes/no prompt with 500-frame timeout. Returns 1 on y/Y, 0 on n/N or timeout.
 // Drains UART/parser between key polls to keep IRC state consistent during the wait.
 // Caller is responsible for any "Cancelled"/"Aborted" message on a 0 return.
 static uint8_t prompt_yn(const char *q) __z88dk_fastcall
@@ -165,8 +158,7 @@ static uint8_t prompt_yn(const char *q) __z88dk_fastcall
     main_puts(q);
     while (tmout--) {
         uint8_t k = in_inkey();
-        net_frame_wait();
-        while (try_read_line_nodrain());
+        prompt_poll();
         if (k == KEY_BREAK) { main_newline(); return 0; }
         k |= 32;
         if (k == 'y' || k == 'n') {
@@ -174,8 +166,7 @@ static uint8_t prompt_yn(const char *q) __z88dk_fastcall
             main_putc(k);
             main_newline();
             while (in_inkey()) {
-                frame_wait();
-                net_pump_rx();
+                prompt_poll();
             }
             return (k == 'y');
         }
@@ -217,6 +208,7 @@ static void err_maxwin(void)
 // Non-static: ASM main_puts checks this to suppress output during help
 uint8_t overlay_mode;
 uint8_t help_page;              // current page (0-based) — non-static for overlay access
+uint8_t server_pass_pending;     // /pass supplied for the next connection
 uint8_t config_dirty;           // 1 = unsaved config changes exist
 uint8_t bookmark_sel;
 // 0 = legacy CFG; bits 0..5 = slot, bit 6 = inferred UI, bit 7 = JOIN; 0x80 = OFF.
@@ -268,19 +260,73 @@ uint8_t check_status(uint8_t level) __z88dk_fastcall
 // COMMAND HANDLERS
 // =============================================================================
 
-// OPT L3: cmd_connect_abort eliminada - inlined en call site
+// Split a manual host[:port] or host [port] before copying either field.
+// HL returns the port (or the default), or NULL for a field that cannot fit.
+static const char *split_server_port(char *host) __z88dk_fastcall ST_NAKED
+{
+    (void)host;
+    __asm
+    ld a,(hl)
+    cp ':'
+    jr z,server_field_bad
+    cp ' '
+    jr z,server_field_bad
+    ld b,IRC_SERVER_SIZE
+server_host_char:
+    ld a,(hl)
+    or a
+    jr z,server_port_default
+    cp '"'
+    jr z,server_field_bad
+    cp ' '
+    jr z,server_port_field
+    cp ':'
+    jr z,server_port_field
+    inc hl
+    djnz server_host_char
+server_field_bad:
+    ld hl,0
+    ret
+server_port_field:
+    ld (hl),0
+    inc hl
+    call _skip_spaces
+    ld a,(hl)
+    or a
+    jr z,server_port_default
+    ld d,h
+    ld e,l
+    ld b,IRC_PORT_SIZE
+server_port_char:
+    ld a,(hl)
+    or a
+    jr z,server_port_done
+    sub '0'
+    cp 10
+    jr nc,server_field_bad
+    inc hl
+    djnz server_port_char
+    jr server_field_bad
+server_port_done:
+    ex de,hl
+    ret
+server_port_default:
+    ld hl,_S_DEFAULT_PORT
+    ret
+    __endasm;
+}
 
-static void cmd_connect(const char *args) __z88dk_fastcall
+static uint8_t cmd_connect(const char *args) __z88dk_fastcall
 { 
     const char *port;
-    char *sep;
+    const char *err;
     uint8_t result;
     uint8_t use_ssl = 0;
     uint8_t use_saved_session = 0;
 
     if (connection_state < STATE_WIFI_OK) {
         ui_err("No WiFi. Use !init");
-        return;
+        return 0;
     }
 
     if (!args || !*args) {
@@ -289,7 +335,7 @@ static void cmd_connect(const char *args) __z88dk_fastcall
             set_attr_sys();
             main_puts2("Already connected to ", irc_server);
             main_putc(':'); main_print(irc_port);
-            return;
+            return 0;
         }
         // No args + not connected: reconnect using config-preloaded server if available
         if (irc_server[0]) {
@@ -297,43 +343,37 @@ static void cmd_connect(const char *args) __z88dk_fastcall
             goto do_connect;
         }
         ui_usage("server host [port]");
-        return;
+        return 0;
     }
 
+    // Confirmation processes incoming notifications, which can overwrite args.
+    st_copy_n(line_buffer + 1, args, sizeof(line_buffer) - 1);
+    args = line_buffer + 1;
+    port = split_server_port((char *)args);
+    if (!port) { ui_err("Bad host/port"); return 0; }
     if (connection_state >= STATE_TCP_CONNECTED) {
         set_attr_err();
         main_puts("Already connected. ");
-        if (!confirm_disconnect()) return;
+        if (!confirm_disconnect()) return 0;
         disconnect_with_feedback();
         draw_status_bar_real();
     }
-    
-    sep = strchr(args, ' ');
-    if (!sep) sep = strchr(args, ':');
-    
-    if (sep) {
-        *sep = '\0';
-        port = sep + 1;
-        port = (const char *)skip_spaces((char *)port);
-    } else {
-        port = NULL;
-    }
-    if (!port || !*port) port = S_DEFAULT_PORT;
+
     auth_profile = 0;
     if (st_stricmp(irc_server, args) || st_stricmp(irc_port, port)) {
+        if (!server_pass_pending) irc_pass[0] = 0;
         auth_mode = AUTH_LEGACY;
         nickserv_nick[0] = nickserv_pass[0] = 0;
     }
     st_copy_n(irc_server, args, sizeof(irc_server));
-    if (strchr(irc_server, '"')) { ui_err("Bad server name"); return; }  // audit L04
-
     st_copy_n(irc_port, port, sizeof(irc_port));
 
 do_connect:
+    server_pass_pending = 0;
 
     if (!irc_nick[0]) {
         ui_sys("Set /nick first");
-        return;
+        return 0;
     }
     
     if (str_to_u16(irc_port) == 6697) use_ssl = 1;
@@ -366,12 +406,12 @@ do_connect:
 
     result = net_connect(irc_server, irc_port, use_ssl);
     if (result != NET_CONNECT_OK) {
-        if (result == NET_CONNECT_CANCELLED) ui_err(S_CANCELLED);
-        else if (result == NET_CONNECT_DNS_FAILED) ui_err("DNS failed");
-        else if (result == NET_CONNECT_REFUSED) ui_err(S_CONN_REFUSED);
-        else if (result == NET_CONNECT_ERROR) ui_err("Connection error");
-        else ui_err(S_TIMEOUT);
-        goto connect_fail;
+        if (result == NET_CONNECT_CANCELLED) err = S_CANCELLED;
+        else if (result == NET_CONNECT_DNS_FAILED) err = "DNS failed";
+        else if (result == NET_CONNECT_REFUSED) err = S_CONN_REFUSED;
+        else if (result == NET_CONNECT_ERROR) err = "Connection error";
+        else err = S_TIMEOUT;
+        goto connect_fail_err;
     }
 
     set_attr_priv(); main_print(S_OK);
@@ -379,19 +419,19 @@ do_connect:
 #ifndef SPECTALK_SPECTRANEXT
     result = net_start_stream();
     if (result == NET_STREAM_MODE_FAILED) {
-        ui_err("CIPMODE FAIL");
-        goto connect_fail;
+        err = "CIPMODE FAIL";
+        goto connect_fail_err;
     }
     if (result == NET_STREAM_PROMPT_FAILED) {
         // rx_line has captured data — scan for IRC ban numeric (465/466)
         char *p = (char *)rx_line;
         while (*p) {
             if (is_ban_numeric_at(p)) {
-                ui_err("Banned"); goto connect_fail;
+                err = "Banned"; goto connect_fail_err;
             }
             p++;
         }
-        ui_err("No '>' prompt"); goto connect_fail;
+        err = "No '>' prompt"; goto connect_fail_err;
     }
 #endif
     
@@ -414,14 +454,11 @@ do_connect:
         net_send_string("USER "); net_send_string(irc_nick);
         net_send_string(" 0 * :"); net_send_line(irc_nick);
 
-        rx_pos = 0;
-        
         while (!loop_done) {
             if (uart_tx_failed) { abort_msg = S_FAIL; goto join_fail; }
             net_frame_wait();
             if (in_inkey() == KEY_BREAK) {
                 abort_msg = "Aborted.";
-                abort_disc = 1;
                 goto join_fail;
             }
             
@@ -433,29 +470,41 @@ do_connect:
                 line = rx_line;
                 if (line[0] == '@') {
                     line = strchr(line, ' ');
-                    if (line) line++; else { rx_pos = 0; goto registration_next; }
+                    if (line) line++; else goto registration_clear_rx;
                 }
                 
                 // Buscar código numérico de forma eficiente
                 sp = strchr(line, ' ');
+
+                // PING (before numeric check so uncoloned "PING <digits>" is not misparsed)
+                {
+                    char *params = ping_params_start(line);
+                    if (!params && sp) params = ping_params_start(sp + 1);
+
+                    if (params) {
+                        params = skip_spaces(params);
+                        net_send_string(S_PONG); net_send_line(params);
+                        goto registration_clear_rx;
+                    }
+                }
+
                 if (sp && sp[1] >= '0' && sp[1] <= '9') {
                     code = str_to_u16(sp + 1);
                     switch (code) {
-                        case 1: // RPL_WELCOME
+                        case 1: { // RPL_WELCOME: ":server 001 <nick> :text"
+                            char *confirmed = split_at_space(sp + 1);
+                            if (confirmed) split_at_space(confirmed);
                             set_attr_priv(); main_print("Connected!");
-                            if (autojoin && nickserv_pass[0]) {
-                                autojoin_defer_flags |= AUTOJOIN_IDENT_WAIT;
-                                autojoin_ident_grace = 0;
-                            }
-                            connection_state = STATE_IRC_READY; loop_done = 1; rx_pos = 0; continue;
+                            session_registered(confirmed);
+                            loop_done = 1; rx_pos = 0; continue;
+                        }
                         case 433: // Nick in use - try alternate
                             // OPT-P2-B: use shared helper
                             nick_try_alternate();
-                            rx_pos = 0;
-                            goto registration_next;
+                            goto registration_clear_rx;
                         case 432: case 436: abort_msg = "Invalid nick"; abort_disc = 0; goto join_fail;
-                        case 464: case 461: abort_msg = "Auth failed"; abort_disc = 1; goto join_fail;
-                        case 465: case 466: abort_msg = "Banned"; abort_disc = 1; goto join_fail;
+                        case 464: case 461: abort_msg = "Auth failed"; goto join_fail;
+                        case 465: case 466: abort_msg = "Banned"; goto join_fail;
                     }
                 }
                 
@@ -468,20 +517,8 @@ do_connect:
                         if (*ls == '*') { ls++; ls = skip_spaces(ls); }
                         if (ls[0] == 'L' && ls[1] == 'S') {
                             net_send_line(S_CAP_END);
-                            rx_pos = 0; goto registration_next;
+                            goto registration_clear_rx;
                         }
-                    }
-                }
-                
-                // PING
-                {
-                    char *params = ping_params_start(line);
-                    if (!params && sp) params = ping_params_start(sp + 1);
-
-                    if (params) {
-                        params = skip_spaces(params);
-                        net_send_string(S_PONG); net_send_line(params);
-                        rx_pos = 0; goto registration_next;
                     }
                 }
 
@@ -503,16 +540,21 @@ do_connect:
                 // FIX P0-1: Verificar longitud antes de acceder a índices
                 if (rx_last_len >= 3 && rx_line[0] == 'C' && rx_line[1] == 'L' && rx_line[2] == 'O') {  // CLOSED
                     abort_msg = "Connection lost";
-                    abort_disc = 1;
                     goto join_fail;
                 }
-                
+
+registration_clear_rx:
                 rx_pos = 0;
             } else {
+#ifdef SPECTALK_SPECTRANEXT
+                if (net_take_closed()) {
+                    abort_msg = "Connection lost";
+                    goto join_fail;
+                }
+#endif
                 silence_frames++;
                 if (silence_frames > 1500) {
                     abort_msg = S_TIMEOUT;
-                    abort_disc = 1;
                     goto join_fail;
                 }
             }
@@ -521,7 +563,6 @@ registration_next:
             // keeps sending data (throttle NOTICEs) without completing registration
             if (++total_frames > 3000) {
                 abort_msg = S_TIMEOUT;
-                abort_disc = 1;
                 goto join_fail;
             }
         }
@@ -534,16 +575,17 @@ join_fail:
             abort_msg = 0;
             reset_rx_state();
         }
-    } else {
-        net_disconnect();
     }
     goto connect_cleanup;
 
+    connect_fail_err:
+        ui_err(err);
     connect_fail:
         net_disconnect();
 
     connect_cleanup:
-        cursor_visible = 1; draw_status_bar(); redraw_input_full();
+        draw_status_bar(); cursor_visible = 1; redraw_input_full();
+        return connection_state == STATE_WIFI_OK;
 }
 
 // Wrapper around cmd_connect that offers a one-key retry on failure. Kept
@@ -551,20 +593,31 @@ join_fail:
 // into cmd_connect's body cost ~115B; this wrapper is ~30B).
 static void cmd_connect_retry(const char *args) __z88dk_fastcall
 {
-    cmd_connect(args);
-    while (connection_state >= STATE_WIFI_OK && connection_state < STATE_TCP_CONNECTED
-           && irc_server[0] && irc_nick[0]
-           && prompt_yn("Retry (y/n)?")) {
-        cmd_connect(NULL);
-    }
+    while (cmd_connect(args) && prompt_yn("Retry (y/n)?")) args = NULL;
 }
 
-static void overlay_exec_rx(uint8_t group, uint8_t entry)
+// overlay_exec() that marks rx_overflow when a partial line existed before
+// the load. Same callee frame as overlay_exec: [ret][group][entry].
+void overlay_exec_rx(uint8_t group, uint8_t entry) __z88dk_callee ST_NAKED
 {
-    uint16_t had_partial = rx_pos;
-    overlay_exec(group, entry);
-    if (had_partial) rx_overflow = 1;
+    (void)group; (void)entry;
+    __asm
+    ld hl,(_rx_pos)
+    ld a,h
+    or l
+    jp z,_overlay_exec
+    pop hl
+    pop bc
+    push hl
+    push bc
+    call _overlay_exec
+    ld a,1
+    ld (_rx_overflow),a
+    ret
+    __endasm;
 }
+
+static void enter_overlay_mode(uint8_t m) __z88dk_fastcall;
 
 #define BOOKMARK_TOTAL 5
 #define BOOKMARK_AUTOLOGIN 0x80
@@ -590,11 +643,8 @@ static void bookmark_render_rows(uint8_t prev_slot) __z88dk_fastcall
     overlay_exec_rx(7, 1);
 }
 
-static void bookmark_render_cursor(uint8_t prev_slot) __z88dk_fastcall
-{
-    overlay_slot[0] = prev_slot;
-    overlay_exec_rx(7, 4);
-}
+// Single caller: expanded in place instead of a call frame.
+#define bookmark_render_cursor(prev) (overlay_slot[0] = (prev), overlay_exec_rx(7, 4))
 
 static void bookmark_load_current(void)
 {
@@ -660,14 +710,9 @@ static void bookmark_startup(void)
     autoconnect = autojoin = 0;
     if (!slot) return;
     bookmark_sel = slot - 1;
-    overlay_slot[0] = 0;
+    overlay_slot[0] = 3;
     overlay_exec_rx(BOOKMARK_STORE_GROUP, BOOKMARK_APPLY_ENTRY);
-    if (overlay_slot[0]) {
-        autoconnect = 1;
-        autojoin = (bookmark_active_slot & BOOKMARK_AUTOLOGIN) ? 1 : 0;
-    } else {
-        bookmark_active_slot = BOOKMARK_AUTOLOGIN;
-    }
+    if (!overlay_slot[0]) bookmark_active_slot = BOOKMARK_AUTOLOGIN;
 }
 
 void bookmark_selector_key(uint8_t c) __z88dk_fastcall
@@ -710,8 +755,7 @@ static void cmd_bookmarks(const char *args) __z88dk_fastcall
 {
     (void)args;
     bookmark_sel = 0;
-    overlay_mode = OVERLAY_BOOKMARKS;
-    cursor_visible = 0;
+    enter_overlay_mode(OVERLAY_BOOKMARKS);
     redraw_input_full();
     bookmark_render();
 }
@@ -751,31 +795,13 @@ static void cmd_nick(const char *args) __z88dk_fastcall
     }
 }
 
-static void cmd_str_ovl(const char *args, uint8_t entry) __z88dk_callee
-{
-    if (args && *args) st_copy_n((char *)overlay_slot, args, LINE_BUFFER_SIZE);
-    else overlay_slot[0] = 0;
-
-    overlay_exec_rx(6, entry);
-}
-
-static void cmd_pass(const char *args) __z88dk_fastcall
-{
-    cmd_str_ovl(args, 1);
-}
-
 static void cmd_join(const char *args) __z88dk_fastcall
 {
-    const char *lookup;
+    char *lookup;
     int8_t idx;
-
-    if (!ensure_args(args, "join #channel")) return;
-    // Nivel 2: Servidor
-    if (!check_status(LVL_IRC)) return;
 
     // Tomar SOLO el primer token y truncar en el primer espacio
     char *p = (char *)args;
-    if (!*p) return;
 
     split_at_space(p);
 
@@ -784,11 +810,11 @@ static void cmd_join(const char *args) __z88dk_fastcall
         lookup = p;
     } else {
         search_pattern[0] = '#';
-        st_copy_n(search_pattern + 1, p, 20);
-        search_pattern[21] = '\0';
+        st_copy_n(search_pattern + 1, p, SEARCH_PATTERN_SIZE - 1);
         lookup = search_pattern;
     }
 
+    if (!channel_name_ok(lookup)) return;
     idx = find_channel(lookup);
     if (idx >= 0) {
         switch_or_notify((uint8_t)idx);
@@ -797,7 +823,7 @@ static void cmd_join(const char *args) __z88dk_fastcall
 
     if (find_empty_channel_slot() == -1) { err_maxwin(); return; }
 
-    irc_send_cmd1(S_JOIN_CMD, lookup);
+    send_channel_join(lookup);
     notify2("Joining ", lookup, ATTR_MSG_JOIN);
 }
 
@@ -845,16 +871,7 @@ static void cmd_part(const char *args) __z88dk_fastcall
 }
 
 /* First word of a service login on any network: IDENTIFY, AUTH or LOGIN. */
-static uint8_t auth_verb(const char *m) __z88dk_fastcall
-{
-    static const char verbs[] = "IDENTIFY \0AUTH \0LOGIN \0";
-    const char *v = verbs;
-    do {
-        if (st_stristr(m, v) == m) return 1;
-        v += st_strlen(v) + 1;
-    } while (*v);
-    return 0;
-}
+extern uint8_t auth_verb(const char *m) __z88dk_fastcall;
 
 /* Private text, from /msg or a query window. A login is learned through
    the /login overlay, which sends it without echoing the password. */
@@ -866,7 +883,7 @@ static void send_private(const char *target, const char *msg) __z88dk_callee
         d += st_strlen(d);
         *d++ = ' ';
         st_copy_n(d, msg, AUTH_COMMAND_SIZE + 1);
-        overlay_exec_rx(0, 4);
+        overlay_exec_rx(6, 7);
         return;
     }
     irc_send_privmsg(target, msg);
@@ -901,56 +918,36 @@ static void cmd_msg(const char *args) __z88dk_fastcall
     send_private(target, msg);
 }
 
-static void cmd_reply(const char *args) __z88dk_fastcall
+// Return 1 when a different query was opened and needs announcing.
+static uint8_t open_query(const char *nick) __z88dk_fastcall
 {
-    if (!check_status(LVL_IRC)) return;
-    st_copy_n((char *)overlay_slot, args ? args : "", LINE_BUFFER_SIZE);
-    overlay_exec_rx(6, 6);
-}
-
-static void cmd_notice(const char *args) __z88dk_fastcall
-{
-    if (!check_status(LVL_IRC)) return;
-    st_copy_n((char *)overlay_slot, args ? args : "", LINE_BUFFER_SIZE);
-    overlay_exec_rx(5, 2);
+    int8_t idx = add_query(nick);
+    if (idx < 0) { err_maxwin(); return 0; }
+    status_bar_dirty = 1;
+    if ((uint8_t)idx == current_channel_idx) return 0;
+    switch_to_channel((uint8_t)idx);
+    return 1;
 }
 
 static void cmd_query(const char *args) __z88dk_fastcall
 {
-    char *p;
-
-    // Nivel 2: Requiere IRC para tener un NICK propio válido
-    if (!check_status(LVL_IRC)) return;
-    if (!ensure_args(args, "query nick")) return;
-
-    // Zero-copy: usar el buffer de entrada in-situ
-    p = (char *)args;
-    if (!*p) return;
-
-    split_at_space(p);
-
-    {
-        int8_t idx = add_query(p);
-
-        if (idx >= 0) {
-            if ((uint8_t)idx != current_channel_idx) {
-                switch_to_channel((uint8_t)idx);
-                notify2("Query: ", channels[idx].name, ATTR_MSG_SYS);
-            }
-            status_bar_dirty = 1;
-        } else {
-            err_maxwin();
-        }
-    }
+    // A query window named like a channel would make /join switch to it and never join.
+    if (args && IS_CHAN_PREFIX(args[0])) args = NULL;
+    if (!check_status(LVL_IRC) || !ensure_args(args, "query nick")) return;
+    split_at_space((char *)args);
+    if (open_query(args)) notify2("Query: ", irc_channel, ATTR_MSG_SYS);
 }
 
 void cmd_quit(const char *args) __z88dk_fastcall
 {
     const char *msg;
 
-    // Nivel 1: Solo requiere TCP
-    if (!check_status(LVL_TCP)) return;
-
+    // Keep the reason outside the notification builders' temp_input scratch.
+    msg = S_APPSHORT;
+    if (args && *args) {
+        st_copy_n(line_buffer + 1, args, sizeof(line_buffer) - 1);
+        msg = line_buffer + 1;
+    }
     if (!confirm_disconnect()) return;
 
     set_attr_sys();
@@ -962,9 +959,6 @@ void cmd_quit(const char *args) __z88dk_fastcall
 
     main_puts2("Disconnecting from ", irc_server);
     main_print(S_DOTS3);
-
-    // Mantener workaround callee/ternario (ya validado por ti)
-    msg = (args && *args) ? args : S_APPSHORT;
 
     irc_send_cmd2("QUIT", NULL, msg);
 
@@ -984,10 +978,8 @@ void cmd_quit(const char *args) __z88dk_fastcall
 
 static void cmd_me(const char *args) __z88dk_fastcall
 {
-    if (!ensure_args(args, "me action")) return;
     
     // Nivel 3: Requiere estar DENTRO de un canal/query válido
-    if (!check_status(LVL_CHAN)) return;
     
     net_send_string(S_PRIVMSG);
     net_send_string(irc_channel);
@@ -1003,30 +995,8 @@ static void cmd_me(const char *args) __z88dk_fastcall
     main_putc(' '); main_print(args);
 }
 
-static void cmd_away(const char *args) __z88dk_fastcall
-{
-    if (!check_status(LVL_IRC)) return;
-    st_copy_n((char *)overlay_slot, args ? args : "", LINE_BUFFER_SIZE);
-    overlay_exec_rx(5, 3);
-}
-
-// Cold authentication commands own a stable copy of the input.
-static void cmd_id(const char *args) __z88dk_fastcall
-{
-    if (check_status(LVL_IRC)) cmd_str_ovl(args, 5);
-}
-
-static void cmd_login(const char *args) __z88dk_fastcall
-{
-    if (!check_status(LVL_IRC)) return;
-    st_copy_n((char *)overlay_slot, args ? args : "", LINE_BUFFER_SIZE);
-    overlay_exec_rx(0, 4);
-}
-
 static void cmd_raw(const char *args) __z88dk_fastcall
 {
-    if (!ensure_args(args, "raw IRC_COMMAND")) return;
-    if (!check_status(LVL_IRC)) return; // Nivel 2
     net_send_line(args);
 }
 
@@ -1034,12 +1004,8 @@ static void cmd_whois(const char *args) __z88dk_fastcall
 {
     char *p;
 
-    if (!ensure_args(args, "whois nick")) return;
-    if (!check_status(LVL_IRC)) return; // Nivel 2
-
     /* args viene ya sin espacios iniciales desde parse_user_input */
     p = (char *)args;
-    if (!*p) return;
 
     // PD2: split_at_space() truncates at first space (same as cmd_ignore/friend)
     split_at_space(p);
@@ -1058,7 +1024,6 @@ static void cmd_whois(const char *args) __z88dk_fastcall
 
 static void cmd_list(const char *args) __z88dk_fastcall
 {
-    if (!check_status(LVL_IRC)) return;
     if (!args || !*args) { ui_usage("list #channel"); main_print("(Full list disabled)"); return; }
 
     sys_puts_print("LIST: ", args);
@@ -1067,7 +1032,6 @@ static void cmd_list(const char *args) __z88dk_fastcall
 
 static void cmd_who(const char *args) __z88dk_fastcall
 {
-    if (!check_status(LVL_IRC)) return;
     
     const char *target = (args && *args) ? args : (current_channel_idx ? irc_channel : NULL);
     if (!target || !target[0]) { ui_usage("who #channel or nick"); return; }
@@ -1078,8 +1042,8 @@ static void cmd_who(const char *args) __z88dk_fastcall
 
 static void cmd_names(const char *args) __z88dk_fastcall
 {
-    if (!check_status(LVL_IRC)) return; // Nivel 2
 
+    if (args && *args) split_at_space((char *)args);
     const char *target = (args && *args) ? args : irc_channel;
     if (!target[0] || !IS_CHAN_PREFIX(target[0])) { ui_err(S_MUST_CHAN); return; }
     
@@ -1100,7 +1064,6 @@ static void cmd_names(const char *args) __z88dk_fastcall
 
 static void cmd_topic(const char *args) __z88dk_fastcall
 {
-    if (!check_status(LVL_IRC)) return; // Nivel 2
 
     // Sin args: consultar topic del canal actual
     if (!args || !*args) {
@@ -1112,12 +1075,9 @@ static void cmd_topic(const char *args) __z88dk_fastcall
     // Si args empieza con prefijo de canal: comportamiento original (primer token = canal)
     if (IS_CHAN_PREFIX(args[0])) {
         char *mutable_target = (char *)(void *)args;
-        char *new_topic = NULL;
-        char *space = strchr(mutable_target, ' ');
-        if (space) {
-            *space = '\0';
-            new_topic = space + 1;
-        }
+        // Nothing but spaces after the channel: "/topic #chan " must query, not clear.
+        char *new_topic = split_at_space(mutable_target);
+        if (new_topic && !*new_topic) new_topic = NULL;
         irc_send_cmd2(K_TOPIC, mutable_target, new_topic);
         return;
     }
@@ -1129,7 +1089,6 @@ static void cmd_topic(const char *args) __z88dk_fastcall
 
 static void cmd_mode(const char *args) __z88dk_fastcall
 {
-    if (!check_status(LVL_IRC)) return; // Nivel 2
 
     if (!args || !*args || args[0] == '+' || args[0] == '-') {
         REQUIRE_CHAN();
@@ -1154,9 +1113,6 @@ static void cmd_search(const char *args) __z88dk_fastcall
     char *mutable_args;
     uint8_t is_chan;
     uint8_t len;
-
-    if (!ensure_args(args, "search #pattern or nick")) return;
-    if (!check_status(LVL_IRC)) return;
 
     // args proviene de cmd_copy/line_buffer que es RAM escriturable.
     mutable_args = (char *)args;
@@ -1187,18 +1143,10 @@ static void cmd_search(const char *args) __z88dk_fastcall
     }
 }
 
-static void cmd_ignore(const char *args) __z88dk_fastcall
-{
-    cmd_str_ovl(args, 0);
-}
-
 static void cmd_kick(const char *args) __z88dk_fastcall
 {
     char *nick;
     char *reason;
-
-    if (!ensure_args(args, "kick nick [reason]")) return;
-    if (!check_status(LVL_CHAN)) return;
 
     if (chan_flags & CH_FLAG_QUERY) {
         ui_err("Not in a channel");
@@ -1230,47 +1178,9 @@ static void enter_overlay_mode(uint8_t m) __z88dk_fastcall
     cursor_visible = 0;
 }
 
-static void sys_status(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld de,0x0304
-    jr sys_overlay_common
-    __endasm;
-}
-
-
 static void sys_about(const char *args) __z88dk_fastcall;
 
 // overlay_header: frameless ASM in 40_text_numeric_screen.asm
-
-// overlay_config_render — moved to SPCTLK5.OVL entry 0
-static void sys_config(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld de,0x0403
-    jr sys_overlay_common
-    __endasm;
-}
-
-static void sys_whatsnew(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld de,0x0205
-sys_overlay_common:
-    ld a,e
-    ld (_overlay_mode),a
-    xor a
-    ld (_cursor_visible),a
-    ld e,d
-    ld d,a
-    push de
-    call _overlay_exec
-    ret
-    __endasm;
-}
 
 static void sys_init(const char *args) __z88dk_fastcall
 {
@@ -1285,26 +1195,10 @@ static void sys_init(const char *args) __z88dk_fastcall
     main_puts("Re-initializing ESP... ");
 #endif
     
-#ifdef SPECTALK_SPECTRANEXT
-    /* The cartridge owns sockets directly; do not use the Classic UART path. */
+    /* Close the active stream and clear its session before probing the backend. */
     net_disconnect();
-#else
-#ifndef SPECTALK_NEXT
-    flush_all_rx_buffers(); 
-    uart_send_line(S_AT_CMD);  // OPT M7
-    
-    if (wait_for_response(S_OK, 25)) {
-        uart_send_line(S_AT_CIPCLOSE);
-        wait_for_response(NULL, 10);
-    } 
-#endif
-#endif
-    
     connection_state = STATE_DISCONNECTED;
-    reset_all_channels();
-    network_name[0] = '\0';
-    user_mode[0] = '\0';
-    
+
     result = net_init();
     
     if (result == 0) {
@@ -1327,192 +1221,140 @@ static void sys_init(const char *args) __z88dk_fastcall
     draw_status_bar();
 }
 
+#if !defined(SPECTALK_NEXT) && !defined(SPECTALK_SPECTRANEXT)
+/* 1..4: selected theme waiting for RX. Bit 7: drawing; bit 0: changed. */
+uint8_t pending_theme;
+#endif
+
+static void run_theme(uint8_t t) __z88dk_fastcall
+{
+    uint8_t changed;
+#if defined(SPECTALK_NEXT) || defined(SPECTALK_SPECTRANEXT)
+    uint16_t had_partial = rx_pos;
+    search_pattern[1] = (char)t;
+#endif
+    changed = t != current_theme;
+#if !defined(SPECTALK_NEXT) && !defined(SPECTALK_SPECTRANEXT)
+    pending_theme = 0x80 | changed;
+#endif
+    if (changed) {
+        current_theme = t;
+        nick_color_mode = NICK_COLOR_AUTO;  // the new theme's nick colours
+        apply_theme();
+    }
+#if defined(SPECTALK_NEXT) || defined(SPECTALK_SPECTRANEXT)
+    search_pattern[0] = changed;
+#endif
+    overlay_exec(0, 2);
+#if defined(SPECTALK_NEXT) || defined(SPECTALK_SPECTRANEXT)
+    if (had_partial) rx_overflow = 1;
+#endif
+    if (changed) config_dirty = 1;
+}
+
+#if !defined(SPECTALK_NEXT) && !defined(SPECTALK_SPECTRANEXT)
+/* While waiting, the main loop consumes IRC normally. Bit 7 holds UART
+ * reads during both overlay loads; the Classic's configured CTS handles
+ * arrivals until the ring is available again. */
+static void service_theme(void) ST_NAKED
+{
+    __asm
+    ld a,(_pending_theme)
+    or a
+    ret z
+    ld b,a
+    ; Below TCP_CONNECTED the IRC parser is stopped; stale ESP response
+    ; bytes must not leave an offline theme request waiting forever.
+    ld a,(_connection_state)
+    cp 2
+    jr c,theme_apply_ready
+    call idle_rx_busy
+    ret nz
+theme_apply_ready:
+    ld l,b                     ; idle_rx_busy preserves the requested theme
+    call _run_theme
+    xor a
+    ld (_pending_theme),a
+    ret
+    __endasm;
+}
+#endif
+
 static void cmd_theme(const char *args) __z88dk_fastcall
 {
-    uint8_t t;
-    uint16_t had_partial;
-    const char *p;
-    /* Require exactly one digit (1..3), allow trailing spaces only */
-    if (!args || args[0] < '1' || args[0] > '3') goto theme_usage;
-    p = (const char *)skip_spaces((char *)(args + 1));
-    if (*p) goto theme_usage;
-
-    t = (uint8_t)(args[0] - '0');
-    had_partial = rx_pos;
-    search_pattern[1] = (char)t;
-
-    if (t == current_theme) {
-        search_pattern[0] = 0;
-        overlay_exec(0, 3);
-        if (had_partial) rx_overflow = 1;
+    if (!args || args[0] < '1' || args[0] > '4' || *skip_spaces((char *)(args + 1))) {
+        ui_err("Usage: !theme 1|2|3|4");
         return;
     }
-
-    current_theme = t;
-    apply_theme();
-
-    search_pattern[0] = 1;
-    overlay_exec(0, 3);
-    if (had_partial) rx_overflow = 1;
-    config_dirty = 1;
-    return;
-theme_usage:
-    ui_err("Usage: !theme 1|2|3");
+#if defined(SPECTALK_NEXT) || defined(SPECTALK_SPECTRANEXT)
+    run_theme((uint8_t)(args[0] - '0'));
+#else
+    pending_theme = (uint8_t)(args[0] - '0');
+    service_theme();
+#endif
 }
 
-static void cmd_autoaway(const char *args) __z88dk_fastcall
+extern uint8_t rx_loss_pending;
+static uint8_t process_pending_line(void) ST_NAKED;
+
+static void save_pending_keepalive(void)
 {
-    st_copy_n((char *)overlay_slot, args ? args : "", 16);
-    overlay_exec_rx(6, 3);
+    uint8_t budget = 32;
+#ifdef SPECTALK_NEXT
+    // MMU overlays preserve the queue. Only the partial rx_line is borrowed.
+    if (!rx_pos && !rx_overflow) return;
+    budget = 1;
+#endif
+    // No refills; bound TX-assisted reception too, if the server keeps sending.
+    while (budget-- && process_pending_line()) { }
 }
 
-static void cmd_local_setting(const char *args) __z88dk_fastcall
-{
-    if (args && *args) st_copy_n((char *)overlay_slot + 1, args, 16);
-    else overlay_slot[1] = 0;
-
-    overlay_exec_rx(6, 2);
-}
-
-static void cmd_beep(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    xor a
-cmd_local_setting_a:
-    ld (_overlay_slot),a
-    jp _cmd_local_setting
-    __endasm;
-}
-
-static void cmd_click(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,1
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_nickcolor(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,2
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_traffic(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,3
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_divider(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,8
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_notif(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,4
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_timestamps(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,5
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_autoconnect(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,6
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_autojoin(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,7
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_countsync(const char *args) __z88dk_fastcall ST_NAKED
-{
-    (void)args;
-    __asm
-    ld a,9
-    jr cmd_local_setting_a
-    __endasm;
-}
-
-static void cmd_tz(const char *args) __z88dk_fastcall
-{
-    st_copy_n((char *)overlay_slot, args ? args : "", 8);
-    overlay_exec_rx(4, 3);
-}
-
-static void cmd_friend(const char *args) __z88dk_fastcall
-{
-    if (args && *args) {
-        split_at_space((char *)args);
-        st_copy_n((char *)overlay_slot, args, IRC_NICK_SIZE);
-    } else {
-        overlay_slot[0] = 0;
-    }
-    overlay_exec_rx(6, 4);
-}
-
-// cmd_save — moved to overlay (SPCTLK4.OVL entry 1)
-// After the overlay returns, drain any bytes that arrived during SD I/O and
-// discard through the next LF; those bytes may be a tail fragment.
+// The save overlay borrows rx_line; consume complete controls before lending it.
 void cmd_save(const char *args) __z88dk_fastcall
 {
-    uint8_t discard = (rx_pos != 0) || rx_overflow;
+    uint8_t discard;
     (void)args;
     if (auth_mode == AUTH_PENDING) { ui_err("Login pending"); return; }
-    if (auth_mode == AUTH_SAVE) st_copy_n(search_pattern, autojoin_channels, SEARCH_PATTERN_SIZE);
-    else if (overlay_mode != OVERLAY_BOOKMARKS) snapshot_autojoin_channels();
+    if (!overlay_mode && !deferred_wrap_active && connection_state >= STATE_TCP_CONNECTED)
+        save_pending_keepalive();
+    if (auth_mode == AUTH_PENDING) { ui_err("Login pending"); return; }
+    discard = (rx_pos != 0) || rx_overflow;
+    // search_pattern becomes the channel field of the learned-login bookmark
+    // saved below, and it is shared scratch (switcher map, history draft, /join,
+    // !theme). It is set here for a login just confirmed and for a live session,
+    // from the bookmark selector too. Offline there is no list to give: that
+    // bookmark stays as it was stored and only the configuration is saved.
+    if (auth_mode >= AUTH_SAVE) {
+        // Keep the pre-JOIN login snapshot available for an explicit disk retry.
+        auth_mode = AUTH_SAVE_RETRY;
+        config_dirty = 1;
+        if (connection_state < STATE_IRC_READY ||
+            !(autojoin_defer_flags & (AUTOJOIN_DONE | JOIN_SESSION_KNOWN))) {
+            snapshot_saved_channels();
+            goto bookmark;
+        }
+    } else if (connection_state < STATE_IRC_READY) goto config;
+    snapshot_autojoin_channels();
+bookmark:
     if (auth_mode >= AUTH_LEARNED) {
         uint8_t selected = bookmark_sel;
-        auth_mode = AUTH_LEARNED;
         if (auth_profile) {
             bookmark_sel = auth_profile - 1;
+            overlay_slot[0] = 0;
             overlay_exec(BOOKMARK_STORE_GROUP, BOOKMARK_SAVE_ENTRY);
             bookmark_sel = selected;
             if (!overlay_slot[0]) goto done;
         }
     }
+config:
     overlay_exec(3, 1);
+    if (auth_mode == AUTH_SAVE_RETRY && !config_dirty) auth_mode = AUTH_LEARNED;
 done:
     net_pump_rx();
-    if (discard || rb_head != rb_tail) rx_overflow = 1;
-}
-
-static void auth_save_poll(void)
-{
-    if (auth_mode == AUTH_SAVE && !overlay_mode && !deferred_wrap_active &&
-        !(autojoin_defer_flags & AUTOJOIN_IDENT_WAIT)) cmd_save(0);
+    if (discard || rx_overflow) {
+        rx_overflow = 1;
+        rx_loss_pending = 1;
+    }
 }
 
 // OPT-C14: cmd_clear eliminated — command table points directly to clear_main
@@ -1524,7 +1366,6 @@ static void auth_save_poll(void)
 
 // UserCmd ya está definido arriba (forward declaration para sys_help)
 
-// Wrappers
 static void cmd_close_wrapper(const char *a) __z88dk_fastcall {
     uint8_t f;
     (void)a;
@@ -1538,7 +1379,7 @@ static void cmd_close_wrapper(const char *a) __z88dk_fastcall {
         return;
     }
     if (f & CH_FLAG_QUERY) {
-        notify2(S_CLOSED_SP, irc_channel, ATTR_MSG_SYS);
+        notify2("Closed ", irc_channel, ATTR_MSG_SYS);
         remove_channel(current_channel_idx);
     } else {
         cmd_part("");
@@ -1546,120 +1387,500 @@ static void cmd_close_wrapper(const char *a) __z88dk_fastcall {
 }
 
 
-static void cmd_windows_wrapper(const char *a) __z88dk_fastcall
+extern void channel_context_drain_wrap(void);
+// ASM (10_core_helpers.asm): HL = &channels[L].flags. Called directly because
+// SDCC hoists `ld de,_channels` above `call _l_mul32` here, defeating COPT-9.
+extern uint8_t *l_channel_flags_ptr(uint8_t idx) __z88dk_fastcall;
+
+static void inbox_key(uint8_t c) __z88dk_fastcall
 {
-    (void)a;
-    overlay_exec_rx(0, 2);
+    uint8_t idx = c - '0';
+    if (c == KEY_BREAK) { overlay_exit_full(); return; }
+    // 0-9 (MAX_CHANNELS is 10) close like BREAK, then switch; closed slots are ignored.
+    if (idx < MAX_CHANNELS && (*l_channel_flags_ptr(idx) & CH_FLAG_ACTIVE)) {
+        overlay_exit_full();
+        switch_or_notify(idx);
+        return;
+    }
+    if (c == KEY_ENTER) inbox_flags |= INBOX_DIRTY | INBOX_FULL;
+    // The loader and header reuse RX memory: wait for a complete drained batch.
+    if ((inbox_flags & INBOX_DIRTY) && !rx_pos && rb_head == rb_tail) {
+        inbox_flags &= ~INBOX_DIRTY;
+        overlay_exec(9, 0);
+    }
 }
 
+static void cmd_inbox(const char *args) __z88dk_fastcall
+{
+    (void)args;
+    if (deferred_wrap_active) channel_context_drain_wrap();
+    enter_overlay_mode(OVERLAY_INBOX);
+    inbox_key(KEY_ENTER);
+}
 
 // =============================================================================
 // =============================================================================
-// COMMAND TABLE - SINGLE POOL (names+aliases+help) with uint8 indices
+// COMMAND TABLE - sequential name/alias pairs and packed actions
 // =============================================================================
 
 typedef void (*user_cmd_handler_t)(const char *args) __z88dk_fastcall;
 
-typedef struct {
-    uint8_t name_idx;   // index (0..N-1) of NUL-terminated string in cmd_pool
-    uint8_t alias_idx;  // CMD_IDX_NONE if no alias
-    user_cmd_handler_t fn;
-} PackedCmd;
 
-// Forward declaration needed because sys_help is referenced in USER_COMMANDS initializer.
-static void sys_help(const char *args) __z88dk_fastcall;
+// Recipe tags stay below $2000; every resident handler is linked above $5DC0.
+// Kinds: 1 copy128, 2 IRC copy128, 3 copy16, 4 copy8, 5 nick,
+// 6 modal, 7 no copy, 16..26 local-setting selector. Low byte: entry:group.
+#define CMD_RECIPE(kind, group, entry) \
+    ((user_cmd_handler_t)(((kind) << 8) | ((entry) << 4) | (group)))
+#ifdef SPECTALK_SPECTRANEXT
+#define CMD_SETTING(id) CMD_RECIPE(16 + (id), 2, 1)
+#else
+#define CMD_SETTING(id) CMD_RECIPE(16 + (id), 9, 3)
+#endif
 
-#define CMD_IDX_NONE  ((uint8_t)0xFF)
-#define SYS_CMDS_COUNT 23
-
-// Command names/aliases pool (help strings moved to /SYS/SPECTALK.HLP)
-static const char cmd_pool[] =
-    "help\0h\0status\0s\0init\0i\0config\0cfg\0theme\0about\0server\0connec"
-    "t\0nick\0pass\0id\0join\0j\0part\0p\0msg\0m\0query\0q\0close\0quit\0me"
-    "\0away\0autoaway\0aa\0raw\0whois\0wi\0who\0list\0ls\0names\0topic\0sea"
-    "rch\0ignore\0kick\0k\0channels\0w\0beep\0traffic\0timestamps\0ts\0clear\0cls\0"
-    "save\0sv\0autoconnect\0ac\0tz\0friend\0nickcolor\0nc\0notif\0nf\0"
-    "changelog\0click\0mode\0reply\0notice\0autojoin\0divider\0countsync\0cs\0"
-    "bookmarks\0bm\0login\0"
-;
-
-static const PackedCmd USER_COMMANDS[] = {
-    // --- System commands (! prefix) - SYS_CMDS_COUNT entries ---
-    {   0,   1, sys_help },
-    {   2,   3, sys_status },
-    {   4,   5, sys_init },
-    {   6,   7, sys_config },
-    {   8, 255, cmd_theme },
-    {   9, 255, sys_about },
-    {  43, 255, cmd_beep },
-    {  57,  58, cmd_notif },
-    {  59, 255, sys_whatsnew },
-    {  27,  28, cmd_autoaway },
-    {  44, 255, cmd_traffic },
-    {  45,  46, cmd_timestamps },
-    {  47,  48, (void (*)(const char *))clear_main },
-    {  49,  50, cmd_save },
-    {  51,  52, cmd_autoconnect },
-    {  64, 255, cmd_autojoin },
-    {  53, 255, cmd_tz },
-    {  54, 255, cmd_friend },
-    {  55,  56, cmd_nickcolor },
-    {  65, 255, cmd_divider },
-    {  66,  67, cmd_countsync },
-    {  60, 255, cmd_click },
-    {  68,  69, cmd_bookmarks },
-    // --- IRC commands (/ prefix) ---
-    {  10,  11, cmd_connect_retry },
-    {  12, 255, cmd_nick },
-    {  13, 255, cmd_pass },
-    {  14, 255, cmd_id },
-    {  70, 255, cmd_login },
-    {  15,  16, cmd_join },
-    {  17,  18, cmd_part },
-    {  19,  20, cmd_msg },
-    {  62, 255, cmd_reply },
-    {  63, 255, cmd_notice },
-    {  21,  22, cmd_query },
-    {  23, 255, cmd_close_wrapper },
-    {  24, 255, cmd_quit },
-    {  25, 255, cmd_me },
-    {  26, 255, cmd_away },
-    {  29, 255, cmd_raw },
-    {  30,  31, cmd_whois },
-    {  32, 255, cmd_who },
-    {  33,  34, cmd_list },
-    {  35, 255, cmd_names },
-    {  36, 255, cmd_topic },
-    {  37, 255, cmd_search },
-    {  38, 255, cmd_ignore },
-    {  39,  40, cmd_kick },
-    {  41,  42, cmd_windows_wrapper },
-    {  61, 255, cmd_mode },
+/* Preserve the existing catalog lifetime/fallback of these usage prompts. */
+#define CMD_USAGE(text) (text)
+static const char *const cmd_gate_usage[] = {
+    CMD_USAGE("join #channel"),
+    CMD_USAGE("me action"),
+    CMD_USAGE("raw IRC_COMMAND"),
+    CMD_USAGE("whois nick"),
+    CMD_USAGE("search #pattern or nick"),
+    CMD_USAGE("kick nick [reason]")
 };
+#undef CMD_USAGE
 
-#define USER_COMMANDS_COUNT ((uint8_t)(sizeof(USER_COMMANDS) / sizeof(USER_COMMANDS[0])))
-
-static const char *pool_nth(uint8_t idx) __z88dk_fastcall ST_NAKED
+// HL retains the original args when tail-calling an ordinary fastcall handler.
+static void user_cmd_dispatch(const char *args, uint32_t action) __z88dk_callee ST_NAKED
 {
-    (void)idx;
+    (void)args; (void)action;
     __asm
+    pop bc
+    pop hl
+    pop de
+    ex (sp),hl                 ; high word = gate byte; keep args on the stack
     ld a,l
-    ld hl,_cmd_pool
+    pop hl
+    push bc
+    cp 28                      ; only the six usage indices can address the table
+    ret nc
+    or a
+    jr z,ucmd_have_action
+    push de
+    push hl
+    ld b,a
+    and 28
+    jr z,ucmd_gate_status
+    rrca
+    rrca
+    dec a
+    ld l,a
+    ld h,0
+    add hl,hl
+    ld de,_cmd_gate_usage
+    add hl,de
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    pop hl
+    push hl
+    push bc
+    push de
+    push hl
+    call _ensure_args           ; callee consumes args and usage
+    pop bc
+    ld a,l
+    or a
+    jr z,ucmd_gate_failed
+ucmd_gate_status:
+    ld a,b
+    and 3
+    jr z,ucmd_gate_ready
+    ld l,a
+    call _check_status
+    ld a,l
+    or a
+    jr z,ucmd_gate_failed
+ucmd_gate_ready:
+    pop hl
+    pop de
+    jr ucmd_have_action
+ucmd_gate_failed:
+    pop hl
+    pop de
+    ret
+ucmd_have_action:
+    ld a,d
+    cp 32
+    jr c,ucmd_tagged
+    push de
+    ret
+ucmd_tagged:
+    cp 2
+    jr nz,ucmd_checked
+    push hl
+    push de
+    ld l,2
+    call _check_status
+    ld a,l
+    pop de
+    pop hl
     or a
     ret z
-    ld c,a
+ucmd_checked:
+    ld a,d
+    cp 6
+    jp z,ucmd_launch
+    cp 7
+    jr z,ucmd_launch
+    push de
+    ld b,d
+    ld c,128
+    ld de,_overlay_slot
+    cp 16
+    jr c,ucmd_ordinary
+    sub 16
+    ld (de),a
+    inc de
+    ld c,16
+    jr ucmd_copy_test
+ucmd_ordinary:
+    cp 3
+    jr nz,ucmd_not16
+    ld c,16
+ucmd_not16:
+    cp 4
+    jr nz,ucmd_not8
+    ld c,8
+ucmd_not8:
+    cp 5
+    jr nz,ucmd_copy_test
+    ld c,18
+ucmd_copy_test:
+    ld a,h
+    or l
+    jr z,ucmd_empty
+    ld a,(hl)
+    or a
+    jr z,ucmd_empty
+    ld a,b
+    cp 5
+    jr nz,ucmd_copy
+    push bc
+    push de
+    push hl
+    call _split_at_space
+    pop hl
+    pop de
+    pop bc
+ucmd_copy:
+    EXTERN _st_copy_n_reg
+    ld a,c
+    call _st_copy_n_reg
+    jr ucmd_copied
+ucmd_empty:
     xor a
-pool_nth_scan:
-    cp (hl)
-    inc hl
-    jr nz,pool_nth_scan
-    dec c
-    jr nz,pool_nth_scan
+    ld (de),a
+ucmd_copied:
+    pop de
+ucmd_launch:
+    ld a,e
+    and 15
+    ld c,a
+    ld a,e
+    rrca
+    rrca
+    rrca
+    rrca
+    and 15
+    ld b,a
+    ld a,d
+    cp 6
+    jr z,ucmd_modal
+    push bc
+    call _overlay_exec_rx               ; callee: removes BC
+    ret
+ucmd_modal:
+    ld a,b
+    ld (_overlay_mode),a
+    xor a
+    ld (_cursor_visible),a
+    ld b,0
+    push bc
+    call _overlay_exec
     ret
     __endasm;
 }
 
+// SPCTLK10 parses the name, loads the font and clears the chat. The banner is
+// another overlay, so the fixed rows are repainted from here.
+static void cmd_font(const char *args) __z88dk_fastcall
+{
+    uint8_t was = font_alt;
+    channel_context_drain_wrap();
+    user_cmd_dispatch(args, (uint16_t)CMD_SETTING(10));
+    if (was != font_alt) redraw_fixed_ui();
+}
+
+// Forward declaration needed because sys_help is referenced in USER_COMMANDS initializer.
+static void sys_help(const char *args) __z88dk_fastcall;
+
+#define SYS_CMDS_COUNT 26
+
+// Each record has a name and optional alias, bit-7 terminated.
+// Bit 5 of the primary name's last byte is 1 iff an alias follows (alias ends with bit 5 = 0).
+// Every target keeps these tables in SPECTALK.DAT: tools/cmd_table.py reads
+// them from this source, which no target compiles.
+#ifdef CMD_TABLE_SOURCE
+// Gate: bits 0..1 status; bits 2..4 one-based usage index. Usage is checked first.
+/* Bits 0..1 select the connection check, bits 2..4 index cmd_gate_usage (1..6). */
+#define CMD_GATED(handler, gate) (handler)
+#define CE(c) ((char)(((c) & 0x5F) | 0x80))
+#define CA(c) ((char)((c) | 0x80))
+
+const char sys_cmd_pool[] = {
+    'h','e','l',CA('p'), CE('h'),
+    's','t','a','t','u',CA('s'), CE('s'),
+    'i','n','i',CA('t'), CE('i'),
+    'c','o','n','f','i',CA('g'), 'c','f',CE('g'),
+    't','h','e','m',CE('e'),
+    'a','b','o','u',CE('t'),
+    'b','e','e',CE('p'),
+    'n','o','t','i',CA('f'), 'n',CE('f'),
+    'c','h','a','n','g','e','l','o',CE('g'),
+    'a','u','t','o','a','w','a',CA('y'), 'a',CE('a'),
+    't','r','a','f','f','i',CE('c'),
+    't','i','m','e','s','t','a','m','p',CA('s'), 't',CE('s'),
+    'c','l','e','a',CA('r'), 'c','l',CE('s'),
+    's','a','v',CA('e'), 's',CE('v'),
+    'a','u','t','o','c','o','n','n','e','c',CA('t'), 'a',CE('c'),
+    'a','u','t','o','j','o','i',CE('n'),
+    't',CE('z'),
+    'f','r','i','e','n',CE('d'),
+    'n','i','c','k','c','o','l','o',CA('r'), 'n',CE('c'),
+    'd','i','v','i','d','e',CE('r'),
+    'c','o','u','n','t','s','y','n',CA('c'), 'c',CE('s'),
+    'c','l','i','c',CE('k'),
+    'b','o','o','k','m','a','r','k',CA('s'), 'b',CE('m'),
+    'i','n','b','o',CE('x'),
+    'f','o','n',CE('t'),
+    's','p','l','i',CA('t'), 's',CE('p'),
+    0
+};
+
+const char irc_cmd_pool[] = {
+    's','e','r','v','e',CA('r'), 'c','o','n','n','e','c',CE('t'),
+    'n','i','c',CE('k'),
+    'p','a','s',CE('s'),
+    'i',CE('d'),
+    'l','o','g','i',CE('n'),
+    'j','o','i',CA('n'), CE('j'),
+    'p','a','r',CA('t'), CE('p'),
+    'm','s',CA('g'), CE('m'),
+    'r','e','p','l',CE('y'),
+    'n','o','t','i','c',CE('e'),
+    'q','u','e','r',CA('y'), CE('q'),
+    'c','l','o','s',CE('e'),
+    'q','u','i',CE('t'),
+    'm',CE('e'),
+    'a','w','a',CE('y'),
+    'r','a',CE('w'),
+    'w','h','o','i',CA('s'), 'w',CE('i'),
+    'w','h',CE('o'),
+    'l','i','s',CA('t'), 'l',CE('s'),
+    'n','a','m','e',CE('s'),
+    't','o','p','i',CE('c'),
+    's','e','a','r','c',CE('h'),
+    'i','g','n','o','r',CE('e'),
+    'k','i','c',CA('k'), CE('k'),
+    'c','h','a','n','n','e','l',CA('s'), CE('w'),
+    'm','o','d',CE('e'),
+    0
+};
+
+#undef CE
+#undef CA
+
+const user_cmd_handler_t USER_COMMANDS[] = {
+    sys_help,
+    CMD_RECIPE(6, 3, OVERLAY_STATUS),
+    sys_init,
+    CMD_RECIPE(6, 4, OVERLAY_CONFIG),
+    cmd_theme,
+    sys_about,
+    CMD_SETTING(0),
+    CMD_SETTING(4),
+    CMD_RECIPE(6, 2, OVERLAY_WHATSNEW),
+    CMD_RECIPE(3, 6, 3),
+    CMD_SETTING(3),
+    CMD_SETTING(5),
+    (void (*)(const char *))clear_main,
+    cmd_save,
+    CMD_SETTING(6),
+    CMD_SETTING(7),
+    CMD_RECIPE(4, 4, 3),
+    CMD_RECIPE(5, 6, 4),
+    CMD_SETTING(2),
+    CMD_SETTING(8),
+    CMD_SETTING(9),
+    CMD_SETTING(1),
+    cmd_bookmarks,
+    cmd_inbox,
+    cmd_font,
+    split_toggle,
+    cmd_connect_retry,
+    cmd_nick,
+    CMD_RECIPE(1, 6, 1),
+    CMD_RECIPE(2, 6, 5),
+    CMD_RECIPE(2, 6, 7),
+    CMD_GATED(cmd_join, 0x06),
+    cmd_part,
+    cmd_msg,
+    CMD_RECIPE(2, 6, 6),
+    CMD_RECIPE(2, 5, 2),
+    cmd_query,
+    cmd_close_wrapper,
+    CMD_GATED(cmd_quit, 0x01),
+    CMD_GATED(cmd_me, 0x0B),
+    CMD_RECIPE(2, 5, 3),
+    CMD_GATED(cmd_raw, 0x0E),
+    CMD_GATED(cmd_whois, 0x12),
+    CMD_GATED(cmd_who, 0x02),
+    CMD_GATED(cmd_list, 0x02),
+    CMD_GATED(cmd_names, 0x02),
+    CMD_GATED(cmd_topic, 0x02),
+    CMD_GATED(cmd_search, 0x16),
+    CMD_RECIPE(1, 6, 0),
+    CMD_GATED(cmd_kick, 0x1B),
+    CMD_RECIPE(7, 6, 2),
+    CMD_GATED(cmd_mode, 0x02),
+};
+#elif !defined(CMD_SYS_DAT)
+#error "tools/bpe_build.py did not place the command tables in SPECTALK.DAT"
+#endif
+
+// Two SPECTALK.DAT chains of CMD_PAGE-byte pages, fetched one at a time into
+// cat_buf; each holds whole records (names, gate byte, action word), then 0x00
+// (next page) or 0xFF (end of the chain).
+static uint32_t user_cmd_find(const char *name, uint16_t system) __z88dk_callee ST_NAKED
+{
+    (void)name; (void)system;
+    __asm
+    pop bc
+    pop de
+    pop hl
+    push bc
+    ld a,l
+    EXTERN cmd_page_fetch
+    PUBLIC _cmd_dat_base, _cmd_dat_end, _cmd_dat_chunks  ; SPCTLK11 entry 4 (48K bank 13)
+    defc _cmd_dat_base = CMD_SYS_DAT
+    defc _cmd_dat_end = CMD_DAT_END
+    defc _cmd_dat_chunks = CMD_DMC_CHUNKS
+    ld hl,CMD_IRC_DAT
+    or a
+    jr z,ucf_first
+    ld hl,CMD_SYS_DAT
+ucf_first:
+    push hl                     ; (SP) = DAT offset of the current page
+ucf_page:
+    pop hl
+    push hl
+    push de
+#ifdef SPECTALK_CLASSIC48
+    ld bc,CMD_FETCH_BC          ; 48K: divMMC port and page delta of bank 13
+#endif
+    call cmd_page_fetch         ; HL = cat_buf
+    pop de
+ucf_rec:
+    ld a,(hl)
+    or a
+    jr z,ucf_next_page
+    inc a
+    jr z,ucf_missing
+    call ucf_match              ; Z: the name matched; NZ: A = its last byte
+    jr z,ucf_name
+    bit 5,a
+    jr z,ucf_skip               ; no alias: HL is at the gate
+    call ucf_match
+    jr z,ucf_found
+ucf_skip:
+    inc hl
+    inc hl
+    inc hl
+    jr ucf_rec
+ucf_name:
+    dec hl
+    bit 5,(hl)                  ; an alias follows the name
+    inc hl
+    jr z,ucf_found
+ucf_alias:
+    bit 7,(hl)
+    inc hl
+    jr z,ucf_alias
+ucf_found:
+    pop af                      ; page offset
+    ld e,(hl)                   ; DE:HL = gate byte : action word
+    ld d,0
+    inc hl
+    ld a,(hl)
+    inc hl
+    ld h,(hl)
+    ld l,a
+    ret
+ucf_next_page:
+    pop hl
+    ld bc,CMD_PAGE
+    add hl,bc
+    push hl
+    ld bc,-CMD_DAT_END          ; a corrupt chain stops at the block end
+    add hl,bc
+    jr nc,ucf_page
+ucf_missing:
+    pop hl
+    ld hl,0
+    ld de,0
+    ret
+ucf_match:
+    push bc
+    push de
+ucf_m_loop:
+    ld a,(hl)
+    inc hl
+    ld c,a
+    and 0x5f
+    ld b,a
+    ld a,(de)
+    and 0xdf
+    cp b
+    jr nz,ucf_m_miss
+    inc de
+    bit 7,c
+    jr z,ucf_m_loop
+    ld a,(de)
+    or a
+    jr z,ucf_m_ret
+    jr ucf_m_fail
+ucf_m_miss:
+    bit 7,c
+    jr nz,ucf_m_fail
+ucf_m_skip:
+    ld a,(hl)
+    inc hl
+    ld c,a
+    add a,a
+    jr nc,ucf_m_skip
+ucf_m_fail:
+    ld a,c
+    or a
+ucf_m_ret:
+    pop de
+    pop bc
+    ret
+    __endasm;
+}
+
+#ifndef SPECTALK_NEXT
 const char K_DAT[] = "SPECTALK.DAT";
+#endif
 
 // help_render_page — moved to overlay (SPECTALK.OVL entry 0)
 static void help_render_page(void)
@@ -1667,18 +1888,22 @@ static void help_render_page(void)
     overlay_exec_rx(0, 0);
 }
 
+// Shared by the switcher and the help pager (spectalk.c). Help starts from
+// zero: an auto-close leaves the limit here and would close the next help at once.
+static uint16_t sw_timeout;
+
 static void sys_help(const char *args) __z88dk_fastcall
 {
     (void)args;
     help_page = 0;
+    sw_timeout = 0;
     enter_overlay_mode(OVERLAY_HELP);
     help_render_page();
 }
 
-static void about_process_pending_lines(void) ST_NAKED
+static uint8_t process_pending_line(void) ST_NAKED
 {
     __asm
-about_pending_loop:
     call _try_read_line_nodrain
     ld a,l
     or a
@@ -1687,7 +1912,15 @@ about_pending_loop:
     ld (_server_silence_frames),hl
     ld hl,_rx_line
     call _parse_irc_message
-    jr about_pending_loop
+pending_line_wrap:
+    ld a,(_deferred_wrap_active)
+    or a
+    jr z,pending_line_done
+    call _deferred_wrap_step
+    jr pending_line_wrap
+pending_line_done:
+    ld l,1
+    ret
     __endasm;
 }
 
@@ -1695,9 +1928,18 @@ about_pending_loop:
 static void sys_about(const char *args) __z88dk_fastcall
 {
     (void)args;
+    enter_overlay_mode(OVERLAY_TRANSITION);
+    while (process_pending_line()) { }
+#ifdef SPECTALK_NEXT
+    next_uart_gap = 0;  // Queued ring gaps are consumed before direct RX takes over.
+#endif
     enter_overlay_mode(OVERLAY_ABOUT);
-    about_process_pending_lines();
+#ifdef SPECTALK_SPECTRANEXT
+    // Select before entering Page B; never nest ROM overlay mapping.
+    overlay_exec((current_theme == 2 || current_theme == 4) ? 10 : 1, 0);
+#else
     overlay_exec(1, 0);
+#endif
 }
 
 void parse_user_input(char *line) __z88dk_fastcall
@@ -1756,15 +1998,10 @@ void parse_user_input(char *line) __z88dk_fastcall
     }}
 
     {
-        uint8_t cmds_left = is_sys ? SYS_CMDS_COUNT : (USER_COMMANDS_COUNT - SYS_CMDS_COUNT);
-        const PackedCmd *cmd = is_sys ? USER_COMMANDS : (USER_COMMANDS + SYS_CMDS_COUNT);
-
-        for (; cmds_left != 0; cmds_left--, cmd++) {
-            if (st_stricmp(cmd_str, pool_nth(cmd->name_idx)) == 0 ||
-                (cmd->alias_idx != CMD_IDX_NONE && st_stricmp(cmd_str, pool_nth(cmd->alias_idx)) == 0)) {
-                cmd->fn(args);
-                return;
-            }
+        uint32_t action = user_cmd_find(cmd_str, is_sys);
+        if (action) {
+            user_cmd_dispatch(args, action);
+            return;
         }
     }
 

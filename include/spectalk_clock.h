@@ -6,6 +6,13 @@
 #ifdef SPECTALK_NEXT
 /* Actual video cadence, scaled by 64 to retain fractional frame rates. */
 uint16_t next_clock_second(void);
+/* Read RTC into wall time; result bit 0 = valid, bit 1 = HH:MM changed. */
+uint8_t next_rtc_poll(void);
+extern uint8_t rtc_seconds;
+#endif
+
+#if !defined(SPECTALK_NEXT) && !defined(SPECTALK_SPECTRANEXT)
+void classic_clock_tick(void);
 #endif
 
 /* The application owns timezone/display/tick policy; the selected backend

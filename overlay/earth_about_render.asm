@@ -1,20 +1,22 @@
 ;; earth_about_render.asm -- SpecTalkZX !about Earth renderer.
 ;; Large bitmap/logo/delta payloads live in SPECTALK.DAT. This overlay keeps
 ;; only renderer code, compact buffers, and span metadata.
+INCLUDE "../include/memory_map.inc"
 
 SECTION code_user
 
-PUBLIC _earth_draw_frame
-PUBLIC _earth_apply_frame_delta
-PUBLIC _earth_apply_attr_delta
+IFNDEF SPECTALK_NEXT
+PUBLIC _earth_draw_frame, _earth_read_logo, _earth_frame_buffer
+IFNDEF SPECTALK_WIRE
+PUBLIC _earth_apply_frame_delta, _earth_apply_attr_delta
+PUBLIC _earth_validate_frame_delta, _earth_validate_attr_delta, _earth_attr_buffer
+ENDIF
+ENDIF
+IFNDEF SPECTALK_WIRE
 PUBLIC earth_apply_delta
-PUBLIC _earth_validate_frame_delta
-PUBLIC _earth_validate_attr_delta
-PUBLIC _earth_read_logo
+ENDIF
 PUBLIC _earth_ikkle_draw
 PUBLIC _earth_draw_separator
-PUBLIC _earth_frame_buffer
-PUBLIC _earth_attr_buffer
 PUBLIC _about_render_ovl
 PUBLIC _about_close_ovl
 PUBLIC _about_packet_slot
@@ -26,11 +28,7 @@ EXTERN _dat_fseek_set
 DEFC DATA_FREAD = _dat_fread
 DEFC DATA_FSEEK = _dat_fseek_set
 ELSE
-IFDEF SPECTALK_SPECTRANEXT
 EXTERN _dat_open
-ELSE
-EXTERN _esx_fopen
-ENDIF
 EXTERN _esx_fread
 EXTERN _esx_fclose
 EXTERN _esx_fseek_set
@@ -43,11 +41,9 @@ EXTERN _esx_buf
 EXTERN _esx_count
 EXTERN _esx_result
 EXTERN _ring_buffer
-EXTERN _overlay_slot
 EXTERN _ikkle_packed
 EXTERN _theme_attrs
 EXTERN _current_theme
-EXTERN _K_DAT
 EXTERN _clear_zone
 EXTERN _compute_screen_base
 EXTERN _compute_attr_base
@@ -60,14 +56,18 @@ EXTERN next_earth_open
 EXTERN next_earth_close
 ENDIF
 
-DEFC EARTH_FRAME0_OFFSET = 595
 DEFC EARTH_FRAME0_SIZE = 587
 DEFC EARTH_ATTR0_SIZE  = 44
+DEFC EARTH_PACKET_SIZE = 512
+DEFC EARTH_FRAME_COUNT = 24
+IFNDEF SPECTALK_NEXT
+; Native Next DAT omits Earth; its sources must not see these offsets.
+DEFC EARTH_FRAME0_OFFSET = 595
 DEFC EARTH_ATTR0_OFFSET = 1182
 DEFC EARTH_DELTA_OFFSET = 2048
-DEFC EARTH_PACKET_SIZE = 512
 DEFC EARTH_LOGO_PRELOAD_ROWS = EARTH_LOGO_H - 1
 DEFC EARTH_LOGO_PRELOAD_SIZE = EARTH_LOGO_PRELOAD_ROWS * EARTH_LOGO_W_BYTES
+ENDIF
 DEFC TA_MSG_CHAN  = 2
 DEFC TA_MAIN_BG   = 5
 DEFC TA_MSG_SYS   = 9
@@ -92,6 +92,52 @@ ENDIF
         ld (_earth_ready),a
         jp _input_cache_invalidate
 
+IFDEF SPECTALK_WIRE
+        INCLUDE "wire_about_core.asm"
+ELSE
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+PUBLIC earth_packet_load
+; DI on entry. Read packed Earth frame packet from virtual DAT (or SD fallback).
+; BC = EARTH_PACKET_SIZE on complete transfer, zero on failure.
+earth_packet_load:
+        ld a,(_frame_idx)
+        call earth_packet_size
+        call DATA_FSEEK
+        dec l
+        jr nz,earth_packet_bad
+        call DATA_FREAD
+        ld hl,(_esx_count)
+        or a
+        sbc hl,bc
+        ld bc,EARTH_PACKET_SIZE
+        ret z
+earth_packet_bad:
+        ld bc,0
+        ret
+earth_packet_size:
+        add a,a
+        ld e,a
+        ld d,0
+        ld hl,earth_packet_offsets
+        add hl,de
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        inc hl
+        ld c,(hl)
+        inc hl
+        ld b,(hl)
+        ld h,b
+        ld l,c
+        or a
+        sbc hl,de
+        ld (_esx_count),hl
+        ex de,hl
+        ret
+        INCLUDE "earth_packets.inc"
+ENDIF
+
 _earth_draw_frame:
         push ix
         ld hl,_earth_frame_buffer
@@ -111,28 +157,11 @@ _earth_apply_frame_delta:
 _earth_apply_attr_delta:
         ld de,_earth_attr_buffer
         jr earth_apply_delta
+ENDIF
 
-earth_apply_delta:
-        ld a,(hl)
-        inc hl
-        or a
-        ret z
-        jp m,earth_delta_copy
-        ld c,a
-        ld b,0
-        ex de,hl
-        add hl,bc
-        ex de,hl
-        jr earth_apply_delta
+        INCLUDE "earth_delta_codec.inc"
 
-earth_delta_copy:
-        and $7F
-        inc a
-        ld c,a
-        ld b,0
-        ldir
-        jr earth_apply_delta
-
+IFNDEF SPECTALK_NEXT
 ;; Validate one exact-length SKIP/COPY stream before applying it.
 ;; Input: HL=stream, BC=encoded bytes including final zero.
 ;; Output: CF=0 valid with HL just after stream; CF=1 malformed.
@@ -142,55 +171,7 @@ _earth_validate_frame_delta:
 
 _earth_validate_attr_delta:
         ld de,EARTH_ATTR0_SIZE
-
-earth_validate_delta:
-        ld (earth_delta_remaining),de
-earth_validate_next:
-        ld a,b
-        or c
-        jr z,earth_validate_bad
-        ld a,(hl)
-        inc hl
-        dec bc
-        or a
-        jr z,earth_validate_end
-        ld e,a
-        ld d,0
-        jp p,earth_validate_dest
-        res 7,e
-        inc e
-        push hl
-        ld h,b
-        ld l,c
-        or a
-        sbc hl,de
-        jr c,earth_validate_bad_pop
-        ld b,h
-        ld c,l
-        pop hl
-        add hl,de
-earth_validate_dest:
-        push hl
-        ld hl,(earth_delta_remaining)
-        or a
-        sbc hl,de
-        jr c,earth_validate_bad_pop
-        ld (earth_delta_remaining),hl
-        pop hl
-        jr earth_validate_next
-earth_validate_end:
-        ld a,b
-        or c
-        ret z
-earth_validate_bad:
-        scf
-        ret
-earth_validate_bad_pop:
-        pop hl
-        jr earth_validate_bad
-
-earth_delta_remaining:
-        defw 0
+        jr earth_validate_delta
 
 earth_screen_down:
         inc d
@@ -348,7 +329,7 @@ _build_theme_attr_lut:
         ld c,a                           ; C = bg_paper bits (PAPER from theme)
 
         ld a,(_current_theme)
-        ld d,a                           ; D = theme number (1..3)
+        ld d,a                           ; D = theme number (1..4)
 
         ld hl,_theme_attr_lut
         ld b,16                          ; loop counter
@@ -362,9 +343,8 @@ blut_loop:
 blut_no_bright:
         ld e,a                           ; E = raw_decoded
 
+        ; Themes 2/4 open SPCTLK11 before this LUT is built: only 1 and 3 reach it.
         ld a,d
-        cp 2
-        jr z,blut_terminal
         cp 3
         jr z,blut_commander_check
 
@@ -372,13 +352,6 @@ blut_default:
         ld a,e
         and $47
         or c
-        jr blut_store
-
-blut_terminal:
-        ld a,e
-        and $40
-        or c
-        or 4
         jr blut_store
 
 blut_commander_check:
@@ -406,121 +379,11 @@ blut_store:
         ld (smc_lut_hi_hi + 1),a
         ld (smc_lut_hi_lo + 1),a
         ret
+ENDIF
 
-;; Everything from _about_packet_slot up to _about_packet_slot_end is needed only
-;; while ABOUT opens. Once entry 0 returns, globe ticks reuse this dead code area
-;; as the Earth packet buffer, so keep close/tick/seek/apply/draw code above.
-_about_packet_slot:
-_about_render_ovl:
-        call _about_close_ovl
-
-        ld a,(_theme_attrs + TA_MAIN_BG)
-        push af
-        inc sp                          ; attr is a 1-byte callee arg
-        ld bc,(19 << 8) | 2
-        push bc
-        call _clear_zone
-        call _earth_draw_separator
+ENDIF
 
 IFNDEF SPECTALK_NEXT
-IFDEF SPECTALK_SPECTRANEXT
-        call _dat_open
-ELSE
-        ld hl,_K_DAT
-        call _esx_fopen
-ENDIF
-        ld a,(_esx_handle)
-        or a
-        jp z,about_fail
-
-        ld hl,EARTH_FRAME0_OFFSET
-        call DATA_FSEEK
-        ld a,l
-        or a
-        jp z,about_fail
-
-        ld hl,_earth_frame_buffer
-        ld de,EARTH_FRAME0_SIZE
-        call about_read_exact
-        jr nz,about_fail
-
-        ld hl,_earth_attr_buffer
-        ld de,EARTH_ATTR0_SIZE
-        call about_read_exact
-        jr nz,about_fail
-
-        call _build_theme_attr_lut       ; theme is locked while !about open
-        call _earth_draw_frame
-        call _earth_read_logo
-        ld a,l
-        or a
-        jr z,about_fail
-ENDIF
-
-IFDEF SPECTALK_NEXT
-        call next_earth_open
-        ld a,1
-ELSE
-        ld hl,EARTH_DELTA_OFFSET
-        call DATA_FSEEK
-        ld a,l
-        or a
-        jr z,about_fail
-
-        xor a
-        ld (_frame_idx),a
-        inc a
-ENDIF
-        ld (_earth_ready),a
-
-        ld a,(_current_theme)
-        cp 1
-        jr nz,about_theme_attr
-        ld hl,about_s_line1
-        ld d,16
-        ld e,10
-        ld c,$46
-        call _earth_ikkle_draw
-        ld hl,about_s_line2
-        ld d,17
-        ld e,11
-        ld c,$47
-        jr about_draw_line2
-
-about_theme_attr:
-        ld hl,about_s_line1
-        ld d,16
-        ld e,10
-        ld a,(_theme_attrs + TA_MSG_NICK)
-        ld c,a
-        call _earth_ikkle_draw
-        ld hl,about_s_line2
-        ld d,17
-        ld e,11
-        ld a,(_theme_attrs + TA_MSG_CHAN)
-        ld c,a
-
-about_draw_line2:
-        call _earth_ikkle_draw
-        jr about_draw_foot
-
-about_fail:
-        call _about_close_ovl
-
-about_draw_foot:
-        ld hl,about_s_foot
-        ld d,20
-        ld e,18
-        ld a,(_theme_attrs + TA_MSG_SYS)
-        ld c,a
-        call _earth_ikkle_draw
-        jr about_reset_rx
-
-about_reset_rx:
-        ld hl,0
-        ld (_rx_last_len),hl
-        jp _overlay_rx_release
-
 about_read_exact:
 IFDEF SPECTALK_SPECTRANEXT
         push hl                         ; Page B destination
@@ -545,9 +408,204 @@ about_read_exact_fail:
         pop de
 ENDIF
         ret
+ENDIF
+
+;; Everything from _about_packet_slot up to _about_packet_slot_end is needed only
+;; while the photo ABOUT opens. Its ticks reuse this dead code as packet scratch.
+;; Wire patches borrow the same cold region after the title/footer are painted.
+_about_packet_slot:
+IFDEF SPECTALK_WIRE
+IFNDEF SPECTALK_SPECTRANEXT
+IFDEF SPECTALK_CLASSIC128
+; Both callers start from a freshly loaded SP11. Startup calls before networking.
+PUBLIC wire_prepare_128k
+wire_prepare_128k:
+IF WIRE_128_PLAN
+        ld a,(_dat_ram)
+        dec a
+        jr nz,wire_prepare_skip
+        ld hl,(_dat_len)
+        ld de,WIRE_128_DAT_SIZE
+        or a
+        sbc hl,de
+        jr nz,wire_prepare_skip
+        ld a,(_wire_bank_ready)
+        or a
+        ld a,2
+        ld (wire_cached),a
+        jp nz,wire_prepare_done
+        call _dat_open
+        jp wire_fill_128
+ENDIF
+wire_prepare_skip:
+        xor a
+        ret
+ELSE
+; 128 KiB and extended divMMC both keep dedicated wire banks (5..9 vs 27..31).
+PUBLIC wire_prepare_extended
+wire_prepare_extended:
+        ld a,(_dat_ram)
+        cp 2
+        jr z,wire_prepare_dmc_go
+        ld a,(_dmc_bank_ok)
+        bit 2,a
+        ret z
+wire_prepare_dmc_go:
+        call _dat_open
+        ld a,3
+        ld (wire_cached),a
+        jp wire_fill_extended
+ENDIF
+ENDIF
+ENDIF
+_about_render_ovl:
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+IFNDEF SPECTALK_WIRE
+        ; Keep theme routing out of resident RAM; never return to this image.
+EXTERN _overlay_exec
+        ld a,(_current_theme)
+        cp 2
+        jr z,about_open_wire
+        cp 4
+        jr nz,about_open_photo
+about_open_wire:
+        pop hl
+        ld bc,10               ; Atlas id 10, entry 0; callee removes arguments.
+        push bc
+        push hl
+        jp _overlay_exec
+about_open_photo:
+ENDIF
+ENDIF
+ENDIF
+        call _about_close_ovl
+
+        ld a,(_theme_attrs + TA_MAIN_BG)
+        push af
+        inc sp                          ; attr is a 1-byte callee arg
+        ld bc,(19 << 8) | 2
+        push bc
+        call _clear_zone
+        call _earth_draw_separator
+
+IFNDEF SPECTALK_NEXT
+        call _dat_open
+        ld a,(_esx_handle)
+        or a
+        jp z,about_fail
+
+        ; Load the logo before the globe, reusing scratch without touching RX.
+        ld hl,EARTH_ATTR0_OFFSET + EARTH_ATTR0_SIZE
+        call DATA_FSEEK
+        dec l
+        jp nz,about_fail
+        call _earth_read_logo
+        ld a,l
+        or a
+        jp z,about_fail
+
+IFDEF SPECTALK_WIRE
+IFDEF SPECTALK_SPECTRANEXT
+        call wire_open
+        ld a,(_earth_ready)
+        or a
+        jp z,about_fail
+        call _earth_draw_frame
+ENDIF
+ELSE
+        ld hl,EARTH_FRAME0_OFFSET
+        call DATA_FSEEK
+        ld a,l
+        or a
+        jp z,about_fail
+
+        ld hl,_earth_frame_buffer
+        ld de,EARTH_FRAME0_SIZE + EARTH_ATTR0_SIZE
+        call about_read_exact
+        jr nz,about_fail
+
+        call _build_theme_attr_lut       ; theme is locked while !about open
+        call _earth_draw_frame
+ENDIF
+ENDIF
+
+IFDEF SPECTALK_NEXT
+        call next_earth_open
+        ld a,1
+ELSE
+IFDEF SPECTALK_WIRE
+        ld a,1
+ELSE
+        ld hl,EARTH_DELTA_OFFSET
+        call DATA_FSEEK
+        ld a,l
+        or a
+        jr z,about_fail
+
+        xor a
+        ld (_frame_idx),a
+        inc a
+ENDIF
+ENDIF
+        ld (_earth_ready),a
+
+        ld a,(_current_theme)
+        cp 1
+        jr nz,about_theme_attr
+        ld c,$46
+        call about_line1
+        ld c,$47
+        jr about_draw_line2
+
+about_theme_attr:
+        ld a,(_theme_attrs + TA_MSG_NICK)
+        ld c,a
+        call about_line1
+        ld a,(_theme_attrs + TA_MSG_CHAN)
+        ld c,a
+
+about_draw_line2:
+        ld hl,about_s_line2
+        ld d,17
+        ld e,11
+        call _earth_ikkle_draw
+        jr about_draw_foot
+
+about_fail:
+        call _about_close_ovl
+
+about_draw_foot:
+        ld hl,about_s_foot
+        ld d,20
+        ld e,18
+        ld a,(_theme_attrs + TA_MSG_SYS)
+        ld c,a
+        call _earth_ikkle_draw
+
+about_reset_rx:
+        ld hl,0
+        ld (_rx_last_len),hl
+IFDEF SPECTALK_WIRE
+IFNDEF SPECTALK_SPECTRANEXT
+        ; Finish every cold code/string use before wire patches borrow it.
+        call _overlay_rx_release
+        ld a,(_earth_ready)
+        or a
+        ret z
+        jp wire_open
+ENDIF
+ENDIF
+        jp _overlay_rx_release
+
+IFNDEF SPECTALK_NEXT
 
 _earth_read_logo:
-        ld hl,_overlay_slot
+IFDEF SPECTALK_SPECTRANEXT
+        ld hl,_ring_buffer
+ELSE
+        ld hl,_earth_frame_buffer
+ENDIF
         ld (_esx_buf),hl
         ld hl,EARTH_LOGO_PRELOAD_SIZE
         ld (_esx_count),hl
@@ -558,7 +616,11 @@ _earth_read_logo:
         sbc hl,de
         jr nz,earth_logo_fail
 
-        ld hl,_overlay_slot
+IFDEF SPECTALK_SPECTRANEXT
+        ld hl,_ring_buffer
+ELSE
+        ld hl,_earth_frame_buffer
+ENDIF
         ld de,EARTH_LOGO_SCREEN_ADDR
         ld b,EARTH_LOGO_PRELOAD_ROWS
 
@@ -629,25 +691,28 @@ earth_logo_theme1:
 earth_logo_theme3:
         ld a,(_theme_attrs + TA_MAIN_BG)
         ret
+ENDIF
 
 _earth_draw_separator:
+        ld a,(_current_theme)
+        cp 4
+        ret z                           ; Alto already has its banner rule at y=15.
         ld hl,$4040
         ld b,32
-        ld a,$FF
 earth_sep_px_loop:
-        ld (hl),a
+        ld (hl),$FF
         inc l
         djnz earth_sep_px_loop
-        ld hl,$5840
-        ld b,32
-        ld a,(_theme_attrs + TA_MAIN_BG)
-earth_sep_attr_loop:
-        ld (hl),a
-        inc l
-        djnz earth_sep_attr_loop
+IFNDEF SPECTALK_NEXT
+        dec a                           ; theme 1: the p descender cuts the rule
+        ret nz
+        ld hl,$CFF9                     ; BANNER_RULE_NOTCH (spectalk_contract.h)
+        ld ($4041),hl
+ENDIF
         ret
 
 ;; Input: HL = string, D = row, E = 64-col column, C = attr.
+EXTERN _ikkle_draw
 _earth_ikkle_draw:
         ld a,d
         ld (earth_ikkle_row + 1),a
@@ -656,152 +721,99 @@ _earth_ikkle_draw:
         ld c,e
 
 earth_ikkle_char_loop:
-        ld a,(hl)
-        or a
-        jp z,earth_ikkle_done
-        push hl
-
-        ld a,c
-        srl a
-        ld b,a
-        push bc
-        ld a,(hl)
-        cp 33
-        jr c,earth_ikkle_set_attr
-        cp 128
-        jr nc,earth_ikkle_set_attr
-        cp 96
-        jr c,earth_ikkle_no_fold
-        sub 32
-earth_ikkle_no_fold:
-        sub 32
-        add a,a
-        ld e,a
-        ld d,0
-        ld hl,_ikkle_packed
-        add hl,de
-        ld d,(hl)
-        inc hl
-        ld e,(hl)
-
-earth_ikkle_row:
-        ld a,0
-        call earth_screen_base
-        inc h
-        inc h
-        ld a,b
-        add a,l
-        ld l,a
-
-        bit 0,c
-        jr nz,earth_ikkle_odd_col
-
-        ld a,d
-        and $F0
-        ld (hl),a
-        ld a,d
-        and $0F
-        rlca
-        rlca
-        rlca
-        rlca
-        inc h
-        ld (hl),a
-        ld a,e
-        and $F0
-        inc h
-        ld (hl),a
-        ld a,e
-        and $0F
-        rlca
-        rlca
-        rlca
-        rlca
-        inc h
-        ld (hl),a
-        jr earth_ikkle_set_attr
-
-earth_ikkle_odd_col:
-        ld a,d
-        rrca
-        rrca
-        rrca
-        rrca
-        and $0F
-        or (hl)
-        ld (hl),a
-        ld a,d
-        and $0F
-        inc h
-        or (hl)
-        ld (hl),a
-        ld a,e
-        rrca
-        rrca
-        rrca
-        rrca
-        and $0F
-        inc h
-        or (hl)
-        ld (hl),a
-        ld a,e
-        and $0F
-        inc h
-        or (hl)
-        ld (hl),a
-
-earth_ikkle_set_attr:
-        pop bc
-        ld a,(earth_ikkle_row + 1)
-        call earth_attr_base
-        ld a,b
-        add a,l
-        ld l,a
 earth_ikkle_attr:
         ld a,0
-        ld (hl),a
-
+        push af
+        inc sp
+        push hl
+earth_ikkle_row:
+        ld e,0
+        ld d,c
+        push de
+        call _ikkle_draw
+        pop de
         pop hl
-        inc hl
-        inc c
-        jp earth_ikkle_char_loop
-
-earth_ikkle_done:
+        inc sp
         ret
 
-earth_screen_base:
-        jp _compute_screen_base
-
-earth_attr_base:
-        jp _compute_attr_base
-
-about_s_line1:
-IFDEF SPECTALK_NEXT
-        db "SPECTALKZX 1.4.2: IRC CLIENT FOR ZX SPECTRUM NEXT",0
-ELSE
-IFDEF SPECTALK_SPECTRANEXT
-        db "SPECTALKZX 1.4.2: IRC CLIENT FOR SPECTRANEXT",0
-ELSE
-        db "SPECTALKZX 1.4.2: IRC CLIENT FOR ZX SPECTRUM",0
+; C = attribute. Draws S_APPNAME ": " S_APPDESC centred on row 16; a Classic
+; 128K machine gets S_128K appended. The ikkle font folds the lower case.
+; Later segments re-enter earth_ikkle_char_loop, which keeps row, attr and C.
+EXTERN _S_APPNAME
+EXTERN _S_APPDESC
+EXTERN S_APPNAME_LEN
+EXTERN S_APPDESC_LEN
+about_line1:
+        ld de,16 * 256 + (64 - S_APPNAME_LEN - 2 - S_APPDESC_LEN) / 2
+IFDEF SPECTALK_CLASSIC128
+EXTERN _S_128K
+EXTERN S_128K_LEN
+EXTERN _ovl_bank_ok
+        ld hl,_ovl_bank_ok
+        ld a,(hl)
+        or a
+        jr z,about_line1_tail            ; HL -> the zero flag byte: empty tail
+        ld e,(64 - S_APPNAME_LEN - 2 - S_APPDESC_LEN - S_128K_LEN) / 2
+        ld hl,_S_128K
+about_line1_tail:
+        push hl
 ENDIF
+        ld hl,_S_APPNAME
+        call _earth_ikkle_draw
+        ld hl,about_s_sep
+        call earth_ikkle_char_loop
+        ld hl,_S_APPDESC
+IFDEF SPECTALK_CLASSIC128
+        call earth_ikkle_char_loop
+        pop hl
 ENDIF
+        jp earth_ikkle_char_loop
+
+about_s_sep:
+        db ": ",0
 about_s_line2:
         db "GITHUB.COM/IGNACIOMONGE/SPECTALKZX GPL-2.0",0
 about_s_foot:
         db "N: What's New  Any key: Exit",0
 _about_packet_slot_end:
-IF _about_packet_slot_end - _about_packet_slot < EARTH_PACKET_SIZE
-        defb 1 / 0
+IFNDEF SPECTALK_NEXT
+IFDEF SPECTALK_WIRE
+IFNDEF SPECTALK_SPECTRANEXT
+IF _about_packet_slot_end - _about_packet_slot < WIRE_PATCH_MAX
+        defs WIRE_PATCH_MAX - (_about_packet_slot_end - _about_packet_slot),0
 ENDIF
-
+ENDIF
+        INCLUDE "wire_spans.inc"
+ELSE
+IFNDEF SPECTALK_SPECTRANEXT
+IF _about_packet_slot_end - _about_packet_slot < EARTH_PACKET_SIZE
+        defs EARTH_PACKET_SIZE - (_about_packet_slot_end - _about_packet_slot),0
+ENDIF
+ENDIF
         INCLUDE "earth_overlay_spans.asm"
+ENDIF
         INCLUDE "earth_logo.asm"
 
+IFDEF SPECTALK_WIRE
+IFNDEF SPECTALK_SPECTRANEXT
+; Startup code/strings are dead once ABOUT starts. Fresh overlay_exec reloads
+; them before any later startup entry; keep the live frame inside this 2K slot.
+PUBLIC wire_frame_over_startup
+DEFC wire_frame_over_startup = 1
+DEFC _earth_frame_buffer = MM_RING_BASE + MM_RING_SIZE - WIRE_FRAME_SIZE
+ELSE
 SECTION bss_user
-;; Not CRT-zeroed; entry 0 reads/builds these before any globe tick uses them.
+_earth_frame_buffer:
+        DS WIRE_FRAME_SIZE
+ENDIF
+ELSE
+SECTION bss_user
+;; Every workspace is initialized at open, never assumed CRT-zeroed.
 _earth_frame_buffer:
         DS EARTH_FRAME0_SIZE
 _earth_attr_buffer:
         DS EARTH_ATTR0_SIZE
 _theme_attr_lut:
         DS 16
+ENDIF
+ENDIF

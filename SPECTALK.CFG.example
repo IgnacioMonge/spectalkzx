@@ -1,24 +1,26 @@
-; SpecTalkZX 1.4.1 example configuration
-; Classic and native Next: copy as /SYS/CONFIG/SPECTALK.CFG or /SYS/SPECTALK.CFG.
-; Spectranext: /CFG/SPECTALK.CFG in local cartridge XFS.
-; Boolean values: 0=off, 1=on unless noted.
+; SpecTalkZX 1.5.0 Iris example configuration.
+; Classic and native Next read /SYS/CONFIG/SPECTALK.CFG or /SYS/SPECTALK.CFG.
+; Spectranext reads /CFG/SPECTALK.CFG on local cartridge XFS.
 
 nick=MyNick
 server=irc.libera.chat
 port=6667
+; Passwords and learned service logins are stored in plain text.
 pass=
 nickpass=
 nickserv=NickServ
-; authcmd= is learned from a private IDENTIFY/AUTH/LOGIN once the server
-; marks the nick identified (+r or 900); stored as plaintext.
 
 autoconnect=0
 autojoin=0
 channels=#spectrum,#zx
-; bookmark= is written by A in !bm: 1-5 starts with that bookmark,
-; 129-133 also enables autojoin, 128 disables both. Leave it out to use this file.
+; In !bm, A selects a startup bookmark. BREAK saves that choice.
+; Leave bookmark= out to use the server and channels above.
 
+; Choose a theme from 1 to 4. Theme 4 is Alto.
 theme=1
+; Use spectalk or bow for the main font.
+font=spectalk
+; Timestamps: 0 off, 1 always, 2 when the minute changes.
 timestamps=2
 beep=1
 click=1
@@ -26,9 +28,10 @@ traffic=1
 divider=1
 countsync=1
 notif=1
-nickcolor=1
+; Omit nickcolor to use the theme's colours. Set 1 for per-nick colours.
 
 autoaway=0
+; Numeric UTC offset, or rtc on supported machines with a local clock.
 tz=1
 tzlast=1
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lock the Classic IRC stream/lifecycle/backend boundary."""
+"""Lock the IRC stream/lifecycle boundary of the ESP-AT backend."""
 
 from pathlib import Path
 import re
@@ -38,7 +38,7 @@ def assert_legacy_calls_owned(path: str, owners: tuple[str, ...]) -> None:
     for match in LEGACY_CALL.finditer(text):
         if not any(start <= match.start() < end for start, end in spans):
             line = text.count("\n", 0, match.start()) + 1
-            raise AssertionError(f"{path}:{line}: legacy UART call outside Classic backend owner")
+            raise AssertionError(f"{path}:{line}: legacy UART call outside ESP-AT backend owner")
 
 
 def function_text(path: str, name: str) -> str:
@@ -64,11 +64,12 @@ spectranext = (ROOT / "src/net_spectranext.c").read_text(encoding="utf-8")
 if "uint8_t net_start_stream(" in spectranext:
     raise AssertionError("Spectranext stream start must not emit a runtime stub")
 
+uart_aliases = header.split("#ifndef SPECTALK_NEXT", 1)[1].split("#else", 1)[1].split("#endif", 1)[0]
+for alias, target in (("net_send_byte", "ay_uart_send"), ("net_send_crlf", "uart_send_crlf"),
+                      ("net_send_line", "uart_send_line")):
+    assert re.search(rf"^#define\s+{alias}\s+{target}$", uart_aliases, re.M)
+
 for alias, target in (
-    ("net_send_byte", "ay_uart_send"),
-    ("net_send_string", "uart_send_string"),
-    ("net_send_crlf", "uart_send_crlf"),
-    ("net_send_line", "uart_send_line"),
     ("net_connect", "classic_net_connect"),
     ("net_prepare", "classic_net_prepare"),
     ("net_start_stream", "classic_net_start_stream"),
@@ -95,8 +96,19 @@ assert_legacy_calls_owned(
         "uart_send_crlf",
         "uart_send_line",
         "esp_at_cmd",
-        "esp_hard_cmd",
         "esp_init",
+    ),
+)
+assert_legacy_calls_owned(
+    "overlay/classic_esp_ovl.c", ("esp_hard_cmd", "classic_esp_init_ovl"),
+)
+assert_legacy_calls_owned(
+    "overlay/spectalk_ovl5.c",
+    (
+        "next_esp_at_cmd",
+        "next_esp_hard_cmd",
+        "next_esp_uart_mode",
+        "next_esp_init_ovl",
     ),
 )
 
@@ -138,10 +150,9 @@ assert_in_order(
     stream_body,
     (
         "wait_drain(20)",
-        "rb_tail = rb_head",
+        "reset_rx_state()",
         'AT+CIPMODE=1',
         "wait_for_response(S_OK, 100)",
-        "wait_drain(20)",
         'AT+CIPSEND\\r\\n',
         "wait_for_prompt_char('>', TIMEOUT_PROMPT)",
     ),
@@ -207,11 +218,21 @@ for owner in (
     "uart_send_crlf",
     "uart_send_line",
     "esp_at_cmd",
-    "esp_hard_cmd",
     "esp_init",
 ):
     if NET_CALL.search(function_text("src/spectalk.c", owner)):
         raise AssertionError(f"Classic ESP-AT owner uses IRC TX seam: {owner}")
+for owner in ("esp_hard_cmd", "classic_esp_init_ovl"):
+    if NET_CALL.search(function_text("overlay/classic_esp_ovl.c", owner)):
+        raise AssertionError(f"Classic ESP-AT overlay uses IRC TX seam: {owner}")
+for owner in (
+    "next_esp_at_cmd",
+    "next_esp_hard_cmd",
+    "next_esp_uart_mode",
+    "next_esp_init_ovl",
+):
+    if NET_CALL.search(function_text("overlay/spectalk_ovl5.c", owner)):
+        raise AssertionError(f"Next ESP-AT overlay owner uses IRC TX seam: {owner}")
 
 for path in ("src/irc_handlers.c", "src/user_cmds.c", "src/spectalk.c"):
     text = (ROOT / path).read_text(encoding="utf-8")

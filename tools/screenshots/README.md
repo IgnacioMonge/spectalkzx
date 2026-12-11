@@ -1,6 +1,6 @@
 # README screenshots
 
-These scripts regenerate the gallery images in `images/` from a real build,
+These scripts regenerate the `images/snapshot-*.png` captures from a real build,
 running in ZEsarUX with the ZXESPEmu ESP modem. The client connects to a
 fictional network, `irc.example.net` (ExampleNet), served on localhost, so no
 public IRC server or account appears in the captures.
@@ -31,6 +31,39 @@ python tools/screenshots/scr2png.py packaging/spectranext/loading.scr images/sna
 `scr2png.py` and `bmp2png.py` produce the gallery format: the 256x192 screen
 scaled 2.5x with box filtering, centred on a 682x520 black canvas.
 `python tools/screenshots/test_scr2png.py` checks that geometry.
+
+## README animations
+
+`readme_media.py` writes `images/readme/`: the rainbow divider, the opening
+carousel of the three platforms, the Next themes and the Spectranext GIFs of
+split view, inbox, fonts and About. The carousel and theme animations reuse
+the gallery captures `images/iris-*.png`; the carousel's name plate is typed
+on the Spectranext input line, so it uses the program's own font. The
+Spectranext GIFs need no
+emulator window: the Z80 harness of `tools/test_about_entry_rx_cpu.py` runs a
+Spectranext RELEASE build, so every frame is drawn by the program's own code.
+Pass the directory that holds the build's TAP, OVL, DAT and maps (`build/`
+after `make spectranext`):
+
+```sh
+python tools/screenshots/readme_media.py build                          # all assets
+python tools/screenshots/readme_media.py build images/readme platforms  # one GIF
+```
+
+The Spectrum Next GIFs `iris-next-split.gif` and `iris-next-about.gif` come
+from headless ZEsarUX sessions of the release NEX, set up as in `shots.py` but
+with `channels=#spectrum,#next` and `timestamps=1`, while `irc_fake.py` serves
+both channels. Timed `save-screen` bursts give the frames. Split view merges
+repeats and keeps each frame's capture interval. ZEsarUX stalls while it saves
+a screen, so the bursts caught 35 of the 48 About globe frames; each matched
+one frame of `release/about_earth/earth_next_48.zip` pixel for pixel at the
+sprite position. The About GIF therefore places all 48 of those frames, in
+program order (47, then 0 to 46), on one captured About screen, at the
+40 ms globe tick of the main loop (every two frames).
+
+After editing any README, run `python tools/check_readme_i18n.py`: each
+translation must keep the English guide's code, links, anchors, tables and
+images.
 
 ## UART burst measurements
 

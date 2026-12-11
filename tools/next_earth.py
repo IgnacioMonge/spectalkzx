@@ -1,10 +1,13 @@
 """Pack native Next SKIP/COPY globe deltas and shared RGB333/static resources."""
 from io import BytesIO
 from pathlib import Path
+import subprocess
+import tempfile
 from zipfile import ZipFile
 
 from PIL import Image
 from about_earth_polish import encode_delta
+from mockup_wireframe import globe
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "release/about_earth/earth_next_48.zip"
@@ -17,6 +20,58 @@ LOGO_SOURCE = SOURCE.with_name("logo_next.png")
 STARFIELD_BANK = FIRST_BANK + FRAME_COUNT // 2
 FRAME_BUFFER_PAGE = 75
 DELTA_TABLE_PAGE = FIRST_BANK * 2 + 2
+WIRE_PAGE = 53
+WIRE_SIZE = 800
+WIRE_TABLE_OFFSET = WIRE_SIZE
+WIRE_BUFFER = 0x4000 + FRAME_SIZE
+RUNTIME_PAGE_COUNT = 32
+PACKED_ENTRY_SIZE = 5  # source page, source offset (u16), ZX0 size (u16)
+
+
+def zx0_pack(data: bytes) -> bytes:
+    """Use z88dk's forward ZX0 format, paired with the cold Z80 decoder."""
+    with tempfile.TemporaryDirectory(prefix="spectalk-next-zx0-") as directory:
+        source = Path(directory) / "block"
+        packed = source.with_suffix(".zx0")
+        source.write_bytes(data)
+        subprocess.run(["z88dk-zx0", "-q", str(source), str(packed)], check=True,
+                       stdout=subprocess.DEVNULL)
+        return packed.read_bytes()
+
+
+def wire_frames():
+    """Pack the exact mono mockup into the existing 25-sprite tile order."""
+    frames = [globe(index).tobytes() for index in range(FRAME_COUNT)]
+    return [bytes(value for sy in range(0, 80, 16) for sx in range(0, 10, 2)
+                  for y in range(sy, sy + 16) for value in frame[y * 10 + sx:y * 10 + sx + 2])
+            for frame in frames]
+
+
+def pack_wireframe(pages, colour_last_page):
+    """Use only spare page heads; starfield tails and colour assets stay intact."""
+    page = WIRE_PAGE - FIRST_BANK * 2
+    if colour_last_page >= page:
+        raise ValueError("Next colour Earth overlaps wireframe page heads")
+    for index in range(page, len(pages) // PAGE_SIZE):
+        if any(pages[index * PAGE_SIZE:index * PAGE_SIZE + FRAME_SIZE]):
+            raise ValueError("Next wireframe page head is occupied")
+    frames = wire_frames()
+    start = page * PAGE_SIZE
+    pages[start:start + WIRE_SIZE] = frames[-1]
+    table = start + WIRE_TABLE_OFFSET
+    offset = WIRE_TABLE_OFFSET + FRAME_COUNT * 3
+    for frame in range(FRAME_COUNT):
+        delta = encode_delta(frames[frame - 1], frames[frame])
+        if offset + len(delta) > FRAME_SIZE:
+            page += 1
+            offset = 0
+        if page >= len(pages) // PAGE_SIZE or len(delta) > FRAME_SIZE:
+            raise ValueError("Next wireframe exceeds spare Earth page heads")
+        entry = table + frame * 3
+        pages[entry:entry + 3] = bytes((FIRST_BANK * 2 + page,)) + offset.to_bytes(2, "little")
+        start = page * PAGE_SIZE + offset
+        pages[start:start + len(delta)] = delta
+        offset += len(delta)
 
 
 def pack_starfield():
@@ -26,7 +81,7 @@ def pack_starfield():
     background.alpha_composite(image)
     image = background.convert("RGB").quantize(colors=255).convert("RGB")
     colors = [tuple((c * 7 + 127) // 255 for c in rgb)
-              for rgb in image.get_flattened_data()]
+              for rgb in image.getdata()]
     # Global transparency compares RGB332: both darkest blues are transparent.
     visible = sorted({rgb for rgb in colors if rgb[0] or rgb[1] or rgb[2] > 1})
     indices = {rgb: i + 1 for i, rgb in enumerate(visible)}
@@ -47,7 +102,7 @@ def logo_pixels():
     visible = logo.getchannel("A").point(lambda a: 255 if a >= 128 else 0)
     rgb = logo.convert("RGB").quantize(colors=15).convert("RGB")
     pixels = [(tuple(LEVELS[(c * 7 + 127) // 255] for c in p), a)
-              for p, a in zip(rgb.get_flattened_data(), visible.get_flattened_data())]
+              for p, a in zip(rgb.getdata(), visible.getdata())]
     colors = sorted({p for p, a in pixels if a})
     indices = {p: i + 1 for i, p in enumerate(colors)}
     return bytes(indices[p] if a else 0 for p, a in pixels) + bytes(176 * 8), colors
@@ -63,7 +118,7 @@ def earth_assets(path=SOURCE):
             with Image.open(BytesIO(archive.read(name))) as image:
                 if image.size != (80, 80) or image.mode != "RGBA":
                     raise ValueError(f"{name}: expected 80x80 RGBA")
-                pixels = list(image.get_flattened_data())
+                pixels = list(image.getdata())
                 if any(p[3] not in (0, 255) for p in pixels):
                     raise ValueError(f"{name}: alpha must be binary")
                 frames.append(pixels)
@@ -95,7 +150,7 @@ def earth_assets(path=SOURCE):
 def pack_earth(path=SOURCE):
     frames, palette, patterns = earth_assets(path)
     # Keep static-resource tail addresses; at least 31 pages hold the starfield.
-    pages = bytearray(32 * PAGE_SIZE)
+    pages = bytearray(RUNTIME_PAGE_COUNT * PAGE_SIZE)
     pages[:FRAME_SIZE] = frames[-1]  # First tick applies the wrap delta to frame 0.
     pages[FRAME_SIZE:FRAME_SIZE + len(palette)] = palette
     page, offset = 1, 0
@@ -125,4 +180,30 @@ def pack_earth(path=SOURCE):
         pages[start:start + 256] = stars[row * 256:(row + 1) * 256]
     if FIRST_BANK * 2 + len(pages) // PAGE_SIZE > FRAME_BUFFER_PAGE:
         raise ValueError("Next Earth banks overlap the reconstruction buffer")
+    pack_wireframe(pages, page)
     return bytes(pages)
+
+
+def pack_earth_nex():
+    """Store page-local ZX0 streams; startup restores the exact runtime image."""
+    runtime = pack_earth()
+    packed = bytearray(RUNTIME_PAGE_COUNT * PACKED_ENTRY_SIZE)
+    for page in range(RUNTIME_PAGE_COUNT):
+        chunk = zx0_pack(runtime[page * PAGE_SIZE:(page + 1) * PAGE_SIZE])
+        if not 0 < len(chunk) <= PAGE_SIZE:
+            raise ValueError("Next Earth compressed page exceeds startup staging page")
+        offset = len(packed)
+        # Descending expansion may overwrite its own staged stream, never an
+        # earlier stream or the table that remains live until output page zero.
+        if page and offset > page * PAGE_SIZE:
+            raise ValueError("Next Earth packed prefix overlaps descending reconstruction")
+        entry = page * PACKED_ENTRY_SIZE
+        packed[entry:entry + PACKED_ENTRY_SIZE] = (
+            bytes((FIRST_BANK * 2 + offset // PAGE_SIZE,))
+            + (offset % PAGE_SIZE).to_bytes(2, "little")
+            + len(chunk).to_bytes(2, "little"))
+        packed.extend(chunk)
+    packed.extend(bytes(-len(packed) % (2 * PAGE_SIZE)))
+    if len(packed) >= len(runtime):
+        raise ValueError("Next Earth compression does not remove a NEX bank")
+    return bytes(packed)

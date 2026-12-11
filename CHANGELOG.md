@@ -1,8 +1,180 @@
 # SpecTalkZX changelog
 
-Only user-visible changes and compatibility notes are listed here.
+User-visible changes and compatibility notes are listed here.
 
 ## [Unreleased]
+
+## [1.5.0] - Iris - 2026-12-11
+
+Changes since the published **1.4.2 Triton** release.
+
+### Added
+
+- **Split view** on Classic ZX, native Spectrum Next and Spectranext: see two
+  live windows side by side with `!split` (`!sp`) or INV VIDEO (Caps Shift + 4).
+  The current window opens on the left and the previous one on the right.
+  TRUE VIDEO (Caps Shift + 3) changes input focus without losing the draft.
+  Each pane has its own header, scrolling and smart timestamps; window
+  selection, `!clear` and paged results use the focused pane. With EDIT open,
+  TRUE VIDEO changes the destination pane and ENTER opens the selected window
+  there. Split view needs two open windows and ends when switched off, on
+  disconnect or when only one window remains. It is not saved across sessions.
+- **Mention inbox**: `!inbox` gathers one screen of recent channel mentions,
+  wrapping text between words and removing whole oldest notices when full.
+  A blinking envelope marks unread arrivals. The view updates while open;
+  `0`–`9` opens an existing window and BREAK closes it. The inbox is temporary
+  and clears at startup or disconnect.
+- **Server history**: unsolicited server and network-service messages go to
+  window `0`, with a `+` unread marker and up to thirteen wrapped rows to
+  replay when you return. Requested replies such as WHOIS and channel lists
+  stay in the current window. History needs available extra memory; without
+  it, server output retains its previous live behaviour.
+- **Alto**, a fourth theme: `!theme 4` selects a striped monochrome interface
+  with its own connection indicator and mention highlighting. `!save` keeps it.
+- **Two chat fonts**: `!font spectalk` selects the original and `!font bow`
+  selects the adapted Bow Commander font. `!save` remembers the choice.
+  Changing the font clears the focused chat area.
+- Both chat fonts display received `Ñ`, `á`, `é`, `í`, `ó`, `ú` and `¿` from
+  UTF-8 or Latin-1, alongside the existing `ñ`. Other accented capitals and
+  the compact notification font continue to use simplified characters.
+- CTCP TIME replies show the local time when the clock has been synchronized
+  or a local RTC is in use.
+- The user guide is available in French, German, Simplified Chinese, Japanese
+  and Polish (`READMEfr.md`, `READMEde.md`, `READMEzh.md`, `READMEja.md`,
+  `READMEpl.md`), alongside English and Spanish.
+
+### Changed
+
+- Classic now ships as two builds, each with its own TAP, OVL and DAT:
+  **Classic 48K** for a 48K with a divMMC of at least 128 KiB RAM (`make` or
+  `make classic48`), and **Classic 128K** for a 128K, +2, +2A or +3
+  (`make classic128`), which uses the Spectrum's own RAM banks and no divMMC
+  RAM. Files from the two builds cannot be mixed. `make help` lists both
+  targets.
+- Classic can receive IRC traffic while sending a long message. Each busy TX
+  attempt checks TX and RX in one status read and can move one incoming byte
+  into the existing ring. A full ring, an executing overlay, About or a theme
+  redraw leaves the byte under CTS.
+- The EDIT window selector uses compact Ikkle-4 lettering. Window numbers
+  have a `!` for a mention or a `+` for other unread activity.
+- Notices from other users show the sender as `-nick- message` and follow
+  your chat timestamp setting.
+- New default `spectalk` banners on all three platforms. Native Next has its
+  own Next theme with a rainbow divider and sphere connection indicator.
+  The Classic 128K build names the machine as 128K in the banner, startup and
+  About.
+- About uses a green wireframe globe in Terminal and a black wireframe in
+  Alto, with artwork adapted to the theme. The default and blue/red themes
+  retain the colour globe. Classic stores both animations more compactly.
+  A Spectrum 128K prepares all 48 wire frames at startup. On the Next,
+  the NEX stores nine fewer 16 KiB banks and expands the artwork before the
+  network starts. What's New presents the Iris highlights.
+- Classic 48K now shows the 128K loading spinner while it preloads the
+  reusable modules and resources into divMMC RAM. With 128 KiB of divMMC
+  RAM, Help, fonts, the colour globe, the wire module (`SPCTLK11` in bank 10)
+  and all 48 decoded wire frames (in NMI-degradable banks 5–9) are ready at
+  startup, so normal sessions read nothing from SD after startup; if an esxDOS
+  NMI overwrites banks 5–10, wire About and `SPCTLK11` fall back cleanly to SD
+  while preserving all banks 11–15 caches. With 256 KiB or more, the entire
+  DAT, `SPCTLK11` and all 48 decoded wire frames stay in banks 16–31. The
+  Classic 128K build preloads its modules and DAT into the Spectrum's own RAM,
+  caches `SPCTLK11` in bank 6 when the DAT preload succeeds, and reads the
+  colour globe packets directly from its banked DAT. Both machines also use
+  banked RAM for the mention inbox and server history. Physical 48K + divMMC
+  and 128K + divMMC checks (2026-12-01, including NMI round-trip) passed.
+- Native Spectrum Next now runs ten modules directly from 8 KiB MMU pages,
+  up from eight in Triton. A separate page holds mentions and server history.
+- Faster text rendering and more responsive reception under heavy traffic,
+  including native Next chat scrolling and Classic receive scheduling.
+- Classic DivTIESUS with a detected PCF8563 and native Next refresh their RTC
+  clock during sessions without resetting uptime or application timers.
+- Paged output closes after 75–90 seconds without a key, like BREAK, avoiding
+  an unattended MORE prompt holding the session indefinitely. CTCP replies
+  have a short cooldown to prevent request floods from provoking disconnection.
+- The executable, `SPECTALK.OVL` and `SPECTALK.DAT` formats have changed: install
+  the complete matching set for Classic or Spectranext. Native Next remains
+  a self-contained NEX. Existing configuration and bookmarks need no migration;
+  `font=` is optional. Spectranext still requires firmware 1.0 or later.
+- Source builds require Python 3.10 or newer and Pillow 9.1 or newer.
+- The README has a new Iris layout for light and dark GitHub themes under the
+  original SpecTalkZX logo. It opens with a carousel of Classic ZX, Spectrum
+  Next and Spectranext: the platform in front, named below, turns through the
+  program's screens before the next one comes forward. It also animates split
+  view, the mention inbox, themes, fonts and About. Every
+  screen is the program's own output: Spectranext frames come from its release
+  code on an emulated Z80 (`tools/screenshots/readme_media.py`), Classic and
+  Next frames from ZEsarUX captures of the release builds.
+  `tools/check_readme_i18n.py` checks that each translation keeps the
+  commands, links and anchors of the English guide.
+
+### Fixed
+
+- Classic 48K rejects aliased or unwritable divMMC cache banks at startup and
+  retries bank copies if an NMI switches to another signed bank.
+- A disconnected divTIESUS returning `$FF` during an IRC send no longer fills
+  the receive ring.
+- On Classic, a command lookup that falls back to SD now invalidates the input
+  display cache, even if the seek or read fails.
+- On a Classic 48K, an overlay whose divMMC copy fails loads from SD. If the
+  replacement cannot be cached either, later loads skip that slot.
+- Saved sessions keep all nine channel slots, including pending joins and
+  configurations over 512 bytes. Saving after the last channel closes clears
+  the old autojoin list, and later MOTD replies do not repeat autojoin.
+- Confirmed service logins save to the correct profile or bookmark without
+  replacing its channel list. Unconfirmed logins cannot overwrite a saved
+  login; retries, failed writes and confirmation during lists or navigation
+  preserve the previous credentials. Saved passwords retain trailing spaces
+  and tabs; `/id` and `nickpass=` accept up to 63 characters.
+- IRC server passwords belong to their host and port. `/pass` prepares a
+  password for the next connection and the client sends IRC PASS at
+  registration; changing servers clears an inherited password unless another
+  was explicitly prepared. Selecting a bookmark loads its own password.
+- `/reply` follows the latest private message, including private actions.
+  Nick changes update open queries and reply destinations. `/query` rejects
+  channel names, and overlong channel names are rejected without truncation.
+- The client uses the nickname confirmed by the server, handles trailing
+  PART arguments, and keeps joined channels open after a non-fatal numeric 477.
+- Opening or closing About, the inbox and split panes preserves queued
+  messages and incomplete IRC lines. Split focus, close and disconnect paths
+  keep text in the correct pane and preserve input drafts.
+- Receive overflows retain complete earlier lines without joining damaged
+  fragments. Native Next handles UART faults and malformed time replies;
+  Spectranext handles socket closure and failed opens more reliably.
+- Classic screens remain available after navigating to another directory in
+  the esxDOS NMI browser. Replacing program files or swapping the SD card
+  during a session requires restarting SpecTalkZX.
+- Bookmark deletion works on esxDOS 0.8.9; saved bookmarks preserve literal
+  pipes and distinguish matching hosts with different ports.
+- Lists, searches, help and confirmation prompts recover from cancellation,
+  response timeouts and incoming notifications without corrupting drafts or
+  drawing over their controls.
+- Saved nick colours apply at startup; theme changes, separators, window
+  selection and Alto status indicators render consistently. Friend detection
+  still works after removing an earlier friend. Channel actions containing
+  your nick trigger mention alerts; NOTICE and other CTCP packets do not.
+- `!init` closes the old connection and clears the previous session;
+  `!status` hides stale server and latency data until reconnection.
+- Spectranext reports incompatible overlay files and unavailable memory
+  features instead of continuing with invalid resources. If cartridge memory
+  pages are unavailable, the inbox, split view and server history are disabled;
+  a power cycle can restore those pages.
+- A keepalive reply lost during active traffic no longer disconnects the
+  session once the channel goes quiet: the client sends a fresh check first.
+- During connection, a server PING with a numeric token gets its PONG instead
+  of being read as a numeric reply.
+- `Cannot join` errors keep the channel and reason on one line, and
+  `/names #channel` ignores words after the channel name.
+- A join refused with numeric 437, 470 (channel forward) or 479 no longer
+  holds a hidden window slot until disconnect, and `!save` and bookmarks no
+  longer keep the refused channel in the autojoin list.
+- The cursor stays visible when typing on a full input line, and Caps Shift + 9
+  (GRAPHICS) no longer moves the cursor left.
+- A truncated UTF-8 sequence no longer swallows the plain character after it.
+- Classic and native Next ignore an SNTP reply with an empty timestamp instead
+  of setting a wrong clock. Native Next resets the ESP and retries when a
+  startup command cannot be sent.
+- Spectranext clock synchronization can be interrupted with BREAK, and Wi-Fi
+  shows as ready only when the cartridge reports a connected controller.
 
 ## [1.4.2] - Triton - 2026-10-06
 
@@ -247,6 +419,7 @@ by the cartridge package format. Classic ZX is unchanged.
 Earlier releases are available on the
 [GitHub Releases page](https://github.com/IgnacioMonge/SpecTalkZX/releases).
 
+[1.5.0]: https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.5.0
 [1.4.2]: https://github.com/IgnacioMonge/spectalkzx/releases/tag/v1.4.2
 [1.4.1]: https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.4.1
 [1.4.0]: https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.4.0
@@ -254,5 +427,3 @@ Earlier releases are available on the
 [1.3.9]: https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.3.9
 [1.3.8]: https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.3.8
 [1.3.7]: https://github.com/IgnacioMonge/SpecTalkZX/releases/tag/v1.3.7
-
-[Unreleased]: https://github.com/IgnacioMonge/spectalkzx/compare/v1.4.2...main

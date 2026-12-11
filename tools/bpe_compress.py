@@ -3,7 +3,7 @@
 BPE (Byte Pair Encoding) string compressor for SpecTalkZX.
 
 Scans C source files for screen-only string literals, compresses them
-using BPE with tokens 0x80-0xFF, and generates:
+using BPE with tokens 0x87-0xD0, and generates:
   1. Modified .c files with compressed string contents
   2. BPE dictionary binary (for SPECTALK.DAT or ASM include)
   3. Statistics report
@@ -41,7 +41,7 @@ SRC_FILES = [
 SCREEN_FUNCS = {
     'main_puts', 'main_print', 'main_puts2', 'sys_puts_print',
     'ui_err', 'ui_sys', 'ui_usage', 'set_or_toggle_flag',
-    'ui_info', 'ensure_args',
+    'ui_info', 'ensure_args', 'CMD_USAGE',
     'SYS_PUTS', 'SYS_MSG',        # macros that expand to main_puts/ui_sys
     'print_departure',              # calls main_puts internally
 
@@ -73,13 +73,14 @@ UART_CONSTANTS = {
     # File paths — used by esx_fopen (must be plain ASCII for esxDOS)
     'K_CFG_PRI', 'K_CFG_ALT', 'K_DAT',
     # Shared constants used by BOTH main_puts AND direct render (print_big_str/print_str64)
-    'S_APPDESC', 'S_APPNAME', 'S_COPYRIGHT', 'S_CANCELLED', 'S_PROMPT',
+    'S_APPDESC', 'S_128K', 'S_APPNAME', 'S_COPYRIGHT', 'S_CANCELLED', 'S_PROMPT',
 }
 
 # BPE token range
-TOKEN_START = 0x80
-TOKEN_END = 0xFF
-MAX_TOKENS = TOKEN_END - TOKEN_START + 1  # 128
+TOKEN_START = 0x87  # 0x80..0x86 are display glyphs (bpe_build.SPANISH_GLYPHS_PACKED)
+MAX_TOKENS = 74
+TOKEN_END = TOKEN_START + MAX_TOKENS - 1
+MAX_DEPTH = 8
 
 # ============================================================================
 # String extraction
@@ -282,22 +283,27 @@ def count_pairs(data):
     return pairs
 
 
-def bpe_compress(corpus, max_tokens=128):
+def bpe_compress(corpus, max_tokens=MAX_TOKENS):
     """Run BPE compression on corpus. Returns (compressed_data, dictionary)."""
     data = list(corpus)
     dictionary = []  # list of (byte1, byte2) pairs
+    depths = {}
     token = TOKEN_START
 
-    for iteration in range(max_tokens):
+    for iteration in range(min(max_tokens, MAX_TOKENS)):
         pairs = count_pairs(data)
         if not pairs:
             break
 
         # Find most frequent pair
-        best_pair, best_count = pairs.most_common(1)[0]
+        candidates = ((pair, count) for pair, count in pairs.items()
+                      if max(depths.get(pair[0], 0), depths.get(pair[1], 0)) < MAX_DEPTH)
+        best_pair, best_count = max(candidates, key=lambda item: item[1], default=(None, 0))
+        if best_pair is None:
+            break
 
-        # Net savings: (count - 1) bytes saved, minus 3 bytes dict entry (with null term)
-        savings = best_count - 1 - 3
+        # Each dictionary entry stores exactly two operands.
+        savings = best_count - 1 - 2
         if savings <= 0:
             break
 
@@ -315,6 +321,7 @@ def bpe_compress(corpus, max_tokens=128):
             i += 1
 
         dictionary.append(best_pair)
+        depths[token] = 1 + max(depths.get(best_pair[0], 0), depths.get(best_pair[1], 0))
         data = new_data
         token += 1
 
@@ -348,7 +355,7 @@ def split_compressed_strings(compressed_data, original_strings):
 # Analysis & reporting
 # ============================================================================
 
-def analyze(src_files, max_tokens=128):
+def analyze(src_files, max_tokens=MAX_TOKENS):
     """Full analysis: extract, classify, compress, report."""
 
     print("=" * 60)
@@ -384,7 +391,7 @@ def analyze(src_files, max_tokens=128):
     compressed, dictionary = bpe_compress(corpus, max_tokens)
     compressed_content = sum(1 for b in compressed if b != 0)
 
-    dict_size = len(dictionary) * 3  # 2 bytes + null terminator per entry
+    dict_size = len(dictionary) * 2
     decoder_size = 50  # estimated ASM decoder size
 
     content_saved = content_bytes - compressed_content
@@ -396,7 +403,7 @@ def analyze(src_files, max_tokens=128):
     print(f"  Original content:      {content_bytes:5d} bytes")
     print(f"  Compressed content:    {compressed_content:5d} bytes")
     print(f"  Content reduction:     {content_saved:5d} bytes ({100*content_saved/content_bytes:.1f}%)")
-    print(f"  Dictionary ({len(dictionary)}×3):     {dict_size:5d} bytes")
+    print(f"  Dictionary ({len(dictionary)}×2):     {dict_size:5d} bytes")
     print(f"  Decoder (ASM):          ~{decoder_size:4d} bytes")
     print(f"  ---")
     print(f"  NET ROM SAVINGS:       {net_savings:5d} bytes")
@@ -453,24 +460,28 @@ def expand_token(token_idx, dictionary, depth=0):
 # Output generation
 # ============================================================================
 
-BPE_DICT_BSS_SIZE = 222  # Must match asm/spectalk_asm/30_rendering.asm bpe_dict defs
+BPE_DICT_BSS_SIZE = MAX_TOKENS * 2  # Must match rendering.asm bpe_dict reserve
 
 def generate_dict_binary(dictionary):
-    """Generate dictionary as binary data (3 bytes per entry: b1, b2, 0x00).
+    """Generate dictionary as binary data (two operands per entry).
     Pad unused entries with literal pairs to keep the fixed runtime layout."""
     data = bytearray()
+    depths = {}
     for token, (a, b) in enumerate(dictionary, TOKEN_START):
         if not 0 < a < token or not 0 < b < token:
             raise ValueError("BPE operands must be literals or earlier tokens")
+        depth = 1 + max(depths.get(a, 0), depths.get(b, 0))
+        if depth > MAX_DEPTH:
+            raise ValueError("BPE expansion exceeds eight levels")
+        depths[token] = depth
         data.append(a)
         data.append(b)
-        data.append(0)  # null terminator for stack-based expansion
     if len(data) > BPE_DICT_BSS_SIZE:
         raise ValueError(
             f"BPE dict is {len(data)} bytes, but BSS reserve is "
             f"{BPE_DICT_BSS_SIZE}; update bpe_dict defs and BPE_DICT_BSS_SIZE together"
         )
-    data.extend(b"??\0" * ((BPE_DICT_BSS_SIZE - len(data)) // 3))
+    data.extend(b"??" * ((BPE_DICT_BSS_SIZE - len(data)) // 2))
     return bytes(data)
 
 
@@ -478,8 +489,8 @@ def generate_dict_asm(dictionary):
     """Generate dictionary as ASM source."""
     lines = [
         '; BPE dictionary - auto-generated by bpe_compress.py',
-        '; Each entry: 2 expansion bytes + null terminator',
-        f'; {len(dictionary)} entries, {len(dictionary) * 3} bytes',
+        '; Each entry: 2 expansion bytes',
+        f'; {len(dictionary)} entries, {len(dictionary) * 2} bytes',
         '',
     ]
     for i, (a, b) in enumerate(dictionary):
@@ -487,7 +498,7 @@ def generate_dict_asm(dictionary):
         expanded = expand_token(i, dictionary)
         ca = f"0x{a:02X}"
         cb = f"0x{b:02X}"
-        lines.append(f'    defb {ca}, {cb}, 0x00  ; 0x{token:02X} = "{expanded}"')
+        lines.append(f'    defb {ca}, {cb}  ; 0x{token:02X} = "{expanded}"')
     return '\n'.join(lines)
 
 

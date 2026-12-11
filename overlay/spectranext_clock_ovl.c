@@ -27,8 +27,8 @@ extern uint8_t time_minute;
 extern uint8_t time_second;
 extern uint8_t last_frames_lo;
 extern uint16_t tick_accum;
-extern int16_t spxn_resolve(const char *name, uint8_t *ip4be) __z88dk_callee;
-extern void st_copy_n(char *dst, const char *src, uint8_t max_len);
+extern void st_copy_n(char *dst, const char *src, uint8_t max_len) __z88dk_callee;
+extern uint8_t in_inkey(void);
 extern void frame_wait(void);
 extern void draw_status_bar(void);
 
@@ -82,6 +82,13 @@ static void decode_time(const uint8_t *stamp, uint8_t *hour,
                 sub24(remainder, 0x01u, 0x51u, 0x80u); /* 86400 */
         }
     }
+    /* Select the NTP era spanning 1968 through 2104. */
+    if (!(stamp[0] & 0x80u)) {
+        remainder[1] += 0x5Bu; /* 2^32 seconds modulo one day is 0x5B00. */
+        if (remainder[1] < 0x5Bu) ++remainder[2];
+        if (ge24(remainder, 0x01u, 0x51u, 0x80u))
+            sub24(remainder, 0x01u, 0x51u, 0x80u);
+    }
     *hour = 0u;
     while (ge24(remainder, 0u, 0x0Eu, 0x10u)) {
         sub24(remainder, 0u, 0x0Eu, 0x10u); /* 3600 */
@@ -99,7 +106,7 @@ static uint8_t fetch_utc(uint8_t *hour, uint8_t *minute, uint8_t *second)
 {
     struct endpoint destination;
     struct endpoint source;
-    uint16_t ticks = 250u;
+    uint8_t ticks = 250u;
     uint16_t length;
     uint8_t fd;
     uint8_t flags;
@@ -107,14 +114,16 @@ static uint8_t fetch_utc(uint8_t *hour, uint8_t *minute, uint8_t *second)
 
     /* ROM resolver may repage Page B, so stage its overlay-local literal. */
     st_copy_n((char *)ring_buffer, "pool.ntp.org", 16u);
-    if (spxn_resolve((const char *)ring_buffer, destination.ip4be) != SPXN_OK)
-        return 0u;
+    spxn_regs.hl = (uint16_t)(uintptr_t)ring_buffer;
+    spxn_regs.de = (uint16_t)(uintptr_t)destination.ip4be;
+    if (spxn_rom_ixcall(ROM_GETHOSTBYNAME) & ROM_CARRY) return 0u;
     destination.port = NTP_PORT;
     destination.local_port = 0u;
     for (i = 0u; i != NTP_PACKET_SIZE; ++i) overlay_slot[i] = 0u;
     overlay_slot[0] = 0x23u;
 
     spxn_regs.bc = SOCK_DGRAM;
+    spxn_regs.de = 0u;
     if (spxn_rom_hlcall(ROM_SOCKET) & ROM_CARRY) return 0u;
     fd = spxn_regs.a;
     spxn_regs.a = fd;
@@ -128,6 +137,7 @@ static uint8_t fetch_utc(uint8_t *hour, uint8_t *minute, uint8_t *second)
     }
 
     while (ticks--) {
+        if (in_inkey() == 3u) break;
         spxn_regs.a = fd;
         flags = spxn_rom_hlcall(ROM_POLLFD);
         if (flags & ROM_CARRY) break;
@@ -150,7 +160,11 @@ static uint8_t fetch_utc(uint8_t *hour, uint8_t *minute, uint8_t *second)
                     !(overlay_slot[NTP_TX_SECONDS] |
                       overlay_slot[NTP_TX_SECONDS + 1u] |
                       overlay_slot[NTP_TX_SECONDS + 2u] |
-                      overlay_slot[NTP_TX_SECONDS + 3u])) return 0u;
+                      overlay_slot[NTP_TX_SECONDS + 3u] |
+                      overlay_slot[NTP_TX_SECONDS + 4u] |
+                      overlay_slot[NTP_TX_SECONDS + 5u] |
+                      overlay_slot[NTP_TX_SECONDS + 6u] |
+                      overlay_slot[NTP_TX_SECONDS + 7u])) return 0u;
 
                 decode_time(overlay_slot + NTP_TX_SECONDS, hour, minute, second);
                 return 1u;

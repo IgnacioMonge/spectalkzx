@@ -3,18 +3,19 @@ SECTION code_user
 EXTERN _config_render_ovl
 EXTERN _rtc_seed_ovl
 EXTERN _rtc_enable_ovl
-IFDEF SPECTALK_SPECTRANEXT
-EXTERN _config_load_ovl
-ELSE
 IFDEF SPECTALK_NEXT
 EXTERN _next_esp_reset_ovl
-EXTERN _config_load_ovl
-ENDIF
+EXTERN _next_esp_init_ovl
 ENDIF
 PUBLIC _tz_cmd_ovl
 EXTERN _overlay_slot
 EXTERN _sntp_tz
 EXTERN _sntp_tz_last
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+EXTERN _classic_rtc_mask
+ENDIF
+ENDIF
 EXTERN _sntp_init_sent
 EXTERN _sntp_waiting
 EXTERN _sntp_queried
@@ -35,25 +36,27 @@ EXTERN _K_TZ
 DEFC TZ_RTC        = 127
 DEFC STATE_WIFI_OK = 1
 
-IFDEF SPECTALK_SPECTRANEXT
-    dw 5                      ; Spectranext adds the cold config-load entry
-ELSE
 IFDEF SPECTALK_NEXT
-    dw 6                      ; native Next adds reset-pulse and config-load entries
+IFDEF SPECTALK_RTC_DIAG
+    EXTERN _rtc_diag_line
+    EXTERN _rtc_diag_setup
+    dw 8
+ELSE
+    dw 6                      ; native Next adds reset-pulse and ESP init entries
+ENDIF
 ELSE
     dw 4
-ENDIF
 ENDIF
     dw _config_render_ovl     ; entry 0 -> config
     dw _rtc_seed_ovl          ; entry 1 -> cold RTC seed
     dw _rtc_enable_ovl        ; entry 2 -> !tz rtc
     dw _tz_cmd_ovl            ; entry 3 -> !tz numeric
-IFDEF SPECTALK_SPECTRANEXT
-    dw _config_load_ovl       ; entry 4 -> cold config load
-ELSE
 IFDEF SPECTALK_NEXT
     dw _next_esp_reset_ovl    ; entry 4 -> shared bus/ESP reset pulse
-    dw _config_load_ovl       ; entry 5 -> cold config load
+    dw _next_esp_init_ovl     ; entry 5 -> full ESP/flow initialization
+IFDEF SPECTALK_RTC_DIAG
+    dw _rtc_diag_line         ; entry 6 -> opt-in single-run hardware diagnostic
+    dw _rtc_diag_setup        ; entry 7 -> volatile laboratory connection settings
 ENDIF
 ENDIF
 
@@ -149,6 +152,11 @@ tz_store_new:
     jr z, tz_suffix_none
 
     xor a
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+    ld (_classic_rtc_mask),a
+ENDIF
+ENDIF
     ld (_sntp_init_sent), a
     ld (_sntp_waiting), a
     ld (_sntp_queried), a
@@ -175,9 +183,7 @@ tz_show_current:
     ld hl, _K_TZ
     call _sys_puts
     ld hl, tz_rtc_msg
-    call _main_puts
-    call _main_newline
-    jr tz_done
+    jr tz_print_suffix
 
 tz_suffix_none:
     xor a                      ; suffix: none, falls through to tz_print_numeric
@@ -210,7 +216,6 @@ tz_print_suffix:
     call _main_puts
 tz_print_newline:
     call _main_newline
-    jr tz_done
 
 tz_done:
     jp _overlay_rx_release

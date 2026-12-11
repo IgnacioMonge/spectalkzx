@@ -16,6 +16,7 @@ static void clock_fetch(void)
     if (overlay_mode != OVERLAY_NONE) return;
     overlay_exec(5, 0);
     reset_rx_state();
+    clock_retry_frames = clock_synced ? 0u : CLOCK_RETRY_FRAMES;
 }
 
 void clock_init(void)
@@ -26,7 +27,6 @@ void clock_init(void)
         return;
     }
     clock_fetch();
-    clock_retry_frames = CLOCK_RETRY_FRAMES;
 }
 
 void clock_query(void)

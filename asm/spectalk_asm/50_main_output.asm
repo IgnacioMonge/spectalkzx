@@ -4,17 +4,16 @@ EXTERN _ignore_count
 EXTERN _ignore_list
 
 EXTERN _show_timestamps
-EXTERN _wrap_indent
 EXTERN _current_attr
+EXTERN _irc_nick
 EXTERN _deferred_wrap_active
 EXTERN _deferred_wrap_attr
 EXTERN _deferred_wrap_p
+PUBLIC _highlight_mention
 EXTERN _main_clear_indent6
 EXTERN _time_hour
 EXTERN _time_minute
 ; _ATTR_MSG_TIME = _theme_attrs + 12
-EXTERN _last_ts_hour
-EXTERN _last_ts_minute
 
 ; 2B transient scratch in the free printer-buffer tail ($5BE5-$5BFF).
 ; Only live inside main_print_wrapped_ram()'s scan, before render/BPE calls.
@@ -29,9 +28,15 @@ _main_print:
     or a
     ret nz
 
+    ld a, h
+    cp CAT_LIMIT_HI
+    jr c, mp_slow               ; catalog reference: main_puts fetches it
     ld a, (_main_col)
     ld c, a
     ld a, (_wrap_indent)
+    or c
+    ld c, a
+    ld a, (_pane_split)         ; a pane: no full-row fast path
     or c
     jr nz, mp_slow
 
@@ -66,18 +71,31 @@ mp_wrap_reset:
 
 mp_fast:
     pop de                      ; DE = original string
-    ld a, (_current_attr)
-    ld b, a
-    ld c, d                     ; C = str_hi
-    push bc                     ; [str_hi][attr]
-    ld a, (_main_line)
-    ld c, a                     ; C = y
-    ld b, e                     ; B = str_lo
-    push bc                     ; [y][str_lo]
-    call _print_line64_fast
-    pop bc
-    pop bc
+    call plf_main_cur
     jp _main_newline
+
+plf_main_cur:
+    ld a, (_current_attr)
+    ld c, a
+    ld a, (_main_line)
+    jp plf_regs
+
+; Compare HH:MM against last printed timestamp. Returns Z=same, NZ=updated.
+ts_check_update:
+    ld a, (_time_hour)
+    ld hl, _last_ts_hour
+    cp (hl)
+    jr nz, tcu_update
+    ld a, (_time_minute)
+    ld hl, _last_ts_minute
+    cp (hl)
+    ret z
+tcu_update:
+    ld a, (_time_hour)
+    ld (_last_ts_hour), a
+    ld a, (_time_minute)
+    ld (_last_ts_minute), a
+    ret
 
 ; -----------------------------------------------------------------------------
 ; void main_print_time_prefix(void)
@@ -101,30 +119,24 @@ mptp_check:
     cp 2
     jr nz, mptp_do          ; mode 1: always print
 
-    ; mode 2: on-change ? check if HH:MM matches last printed
-    ld a, (_time_hour)
-    ld hl, _last_ts_hour
-    cp (hl)
-    jr nz, mptp_changed     ; hour differs
-    ld a, (_time_minute)
-    ld hl, _last_ts_minute
-    cp (hl)
-    jr nz, mptp_changed     ; minute differs
+    ; mode 2: on-change - check if HH:MM matches last printed
+    call ts_check_update
+    jr nz, mptp_do
 
-    ; Same time ? clear the fixed 6-char indent directly instead of
-    ; paying six full _main_putc(' ') calls.
+    ; Same time - clear the indent directly: 6 columns, or the 3-column
+    ; gutter in a pane (pane_split is 0 or 1).
     ld a, 6
+    ld hl, _pane_split
+    sub (hl)
+    sub (hl)
+    sub (hl)
     ld (_wrap_indent), a
     jp _main_clear_indent6
 
-mptp_changed:
-    ; Update last printed time
-    ld a, (_time_hour)
-    ld (_last_ts_hour), a
-    ld a, (_time_minute)
-    ld (_last_ts_minute), a
-
 mptp_do:
+    ld a, (_pane_split)
+    or a
+    jr nz, split_stamp
     ; saved_attr = current_attr
     ld a, (_current_attr)
     push af
@@ -158,6 +170,123 @@ mptp_do:
     ld a, 6
     ld (_wrap_indent), a
     ret
+
+; Split view: HH above MM in the first attribute cell, ATTR_MSG_TIME.
+; Column 2 is blank; text starts at column 3 and owns the second cell's attr.
+; The 9-px form borrows scanline 7 of a blank cell above, colouring it too.
+; On the first chat row (4), only header scanline 7 must be blank. Otherwise
+; compact 3-high HH leave scanline 3 blank before full-height MM on 4-7.
+; Stateless: the borrow check reads the screen and never overwrites text.
+split_stamp:
+    ld a, (_main_line)
+    call pane_row_addr          ; HL = gutter byte, scanline 0
+    push hl
+    ld a, (_time_hour)
+    call stamp_pair             ; scanlines 0-3
+    ld a, (_time_minute)
+    call stamp_pair             ; scanlines 4-7
+    pop hl
+    push hl
+    inc l                       ; blank column 2, preserve text column 3
+    ld b, 8
+ss_blank:
+    ld a, (hl)
+    and 0x0F
+    ld (hl), a
+    inc h
+    djnz ss_blank
+    ld a, (_main_line)
+    call pane_attr_addr
+    ld a, (_theme_attrs + 12)   ; only the first cell belongs to the stamp
+    ld (hl), a
+
+    ld a, (_main_line)
+    dec a
+    ld c, a                     ; C = main_line - 1 (preserved below)
+    call pane_row_addr
+    ld a, h
+    add a, 7
+    ld h, a                     ; cell above, scanline 7
+    ld a, c
+    cp 4
+    ld b, 1
+    jr c, ss_check
+    ld b, 8
+ss_check:
+    push hl
+ss_check_line:
+    ld a, (hl)
+    or a
+    jr nz, ss_compact
+    dec h
+    djnz ss_check_line
+    pop hl                      ; cell above, scanline 7
+    pop de                      ; own cell, scanline 0
+    ld b, 4                     ; above:7 <- 0, 0 <- 1, 1 <- 2, 2 <- 3
+ss_shift:
+    ld a, (de)
+    ld (hl), a
+    ld h, d
+    ld l, e
+    inc d
+    djnz ss_shift
+    ld (hl), b                  ; scanline 3: the gap
+    ld a, c
+    call pane_attr_addr
+    ld a, (_theme_attrs + 12)
+    ld (hl), a
+    jr ss_done
+ss_compact:
+    pop hl
+    pop hl                      ; own cell, scanline 0
+    ld a, (_time_hour)
+    ld c, 128                   ; compact glyph table, even column
+    call stamp_pair_mode
+ss_done:
+    ld a, 3
+    ld (_wrap_indent), a
+    ld (_main_col), a
+    ret
+
+; A = 0..99, HL = gutter byte: draw both Ikkle digits on 4 scanlines, tens in
+; the left column. Returns HL 4 scanlines lower.
+stamp_pair:
+    ld c, 0                     ; full-height table, even column
+stamp_pair_mode:
+    ld b, -1
+spr_div:
+    inc b
+    sub 10
+    jr nc, spr_div
+    add a, 10                   ; A = units, B = tens
+    push af
+    push hl
+    ld a, b
+    call stamp_digit
+    pop hl
+    pop af
+    inc c                       ; odd column: ORed into the low nibble
+stamp_digit:
+    push hl
+    add a, a
+    ld e, a
+    ld d, 0
+    ld hl, ikkle_packed + 32    ; '0'
+    bit 7, c
+    jr z, sd_table
+    ld hl, stamp_compact_digits
+sd_table:
+    add hl, de
+    ld d, (hl)
+    inc hl
+    ld e, (hl)
+    pop hl
+    jp ikkle_blit_de_hl
+
+; Three scanlines plus one blank; distinct 3x3 hour digits, same nibble format.
+stamp_compact_digits:
+    defb 0xEA,0xE0, 0xC4,0xE0, 0xE6,0xC0, 0xE6,0xE0, 0xAE,0x20
+    defb 0xEC,0x60, 0x8E,0xE0, 0xE2,0x40, 0xEE,0xE0, 0xEE,0x20
 
 ; --- local: print 2-digit decimal from A (00..99), leading zero ---
 ; clobbers AF, BC
@@ -204,9 +333,10 @@ _main_putc:
     
     ld b, a             ; Guardar caracter en B
     
-    ; Chequear l?mite de columna (SCREEN_COLS = 64)
+    ; Wrap at the pane width (64 outside split view)
     ld a, (_main_col)
-    cp 64
+    ld hl, _pane_w
+    cp (hl)
     jr c, mputc_no_wrap
     
     ; Necesitamos wrap - guardar B antes de llamar a main_newline
@@ -219,8 +349,10 @@ _main_putc:
     
 mputc_no_wrap:
     ; Configurar variables globales para el driver de video (bypasea print_char64 de C)
+    ld c, a                 ; C = column in the pane
+    ld hl, _pane_x0
+    add a, (hl)
     ld (_g_ps64_col), a
-    ld c, a
 
     ld a, (_main_line)
     ld (_g_ps64_y), a
@@ -254,11 +386,12 @@ mputc_inc_col:
     ret
 
 ; Shared cached-space renderer.
-; Input: B = col, C = attr, cache row must already match _g_ps64_y.
+; Input: B = col in the pane, C = attr, cache row must already match _g_ps64_y.
 ; Destroys: AF, DE, HL. Preserves: BC.
 main_space_inline:
     ld hl, (cache_scr_base)
-    ld a, b
+    ld a, (_pane_x0)        ; even, so B keeps the nibble parity
+    add a, b
     srl a
     add a, l
     ld l, a
@@ -301,7 +434,8 @@ msi_mask_set:
     ld (hl), a
 
     ld hl, (cache_atr_base)
-    ld a, b
+    ld a, (_pane_x0)
+    add a, b
     srl a
     add a, l
     ld l, a
@@ -310,26 +444,128 @@ msi_mask_set:
 
 
 ; -----------------------------------------------------------------------------
+; Find where one wrapped row ends. HL = text, A = main_col (below 64).
+; Returns DE = text, HL = cut, BC = next row: the same as HL (and a NUL when the
+; text ends here, or a hard cut) or the byte after the last usable space.
+; -----------------------------------------------------------------------------
+wrap_scan:
+    ; avail = pane_w - main_col  -> B
+    ld b, a
+    ld a, (_pane_w)
+    sub b
+    ld b, a
+
+    ; DE = start
+    ld d, h
+    ld e, l
+
+    ld (mpwr_last_space), hl     ; start sentinel: none/first-space => hard cut
+
+ws_scan:
+    ld a, (hl)
+    or a
+    jr z, ws_cut_here
+
+    cp 32                        ; ' '
+    jr nz, ws_scan_next
+    ld (mpwr_last_space), hl
+
+ws_scan_next:
+    inc hl
+    djnz ws_scan
+
+    ; A complete exact-width string needs no word-boundary cut.
+    ld a, (hl)
+    or a
+    jr z, ws_cut_here
+
+    ; Alcanzados "avail" chars
+    ld b, h
+    ld c, l                      ; hard cutpoint / next_start
+    ld hl, (mpwr_last_space)     ; last usable space, or start sentinel
+
+    ; Si no hubo espacio usable (o el unico espacio es el primero), hard cut
+    or a
+    sbc hl, de
+    jr z, ws_cut_hard
+    add hl, de
+
+    ; cutpoint = HL (espacio), next_start = HL+1
+    ld b, h
+    ld c, l
+    inc bc
+    ret
+
+ws_cut_hard:
+    ld h, b
+    ld l, c
+ws_cut_here:
+    ; cutpoint = HL (NUL o start+avail), next_start = HL
+    ld b, h
+    ld c, l
+    ret
+
+; -----------------------------------------------------------------------------
+; Print the wrapped row wrap_scan found. Z = print_line64_fast from an even
+; main_col, NZ = main_puts. Returns HL = next row, DE = end of this one.
+; -----------------------------------------------------------------------------
+wrap_render:
+    ; Guardar char original y cortar temporalmente
+    ld a, (hl)
+    push af                      ; saved cut byte
+    ld (hl), 0
+    push hl                      ; cutpoint
+    push bc                      ; next_start
+    jr nz, wr_print_puts
+    ld a, (_pane_split)          ; a pane: no full-row fast path
+    or a
+    jr nz, wr_print_puts
+
+    ld a, (_main_col)
+    rrca
+    ld (_plf_start_byte), a
+
+    ; segment length = cut - start (low byte is enough, max 64)
+    ld a, l
+    sub e
+    push af
+
+    ; call print_line64_fast(main_line, start, current_attr)
+    call plf_main_cur
+
+    pop af                       ; A = segment length
+    ld hl, _main_col
+    add a, (hl)
+    ld (hl), a
+    jr wr_done
+
+wr_print_puts:
+    ex de, hl
+    call _main_puts
+
+wr_done:
+    pop hl                       ; HL = next_start
+    pop de                       ; DE = cutpoint
+    pop af
+    ld (de), a
+    ret
+
+; -----------------------------------------------------------------------------
 ; void main_print_wrapped_ram(char *s) __z88dk_fastcall
 ; Wrap por palabras dentro del ancho disponible (64 - main_col).
 ; HL = string (RAM)  [MODIFICA temporalmente RAM insertando 0]
 ; Input is one decoded IRC/input line, without embedded LF or BPE tokens.
 ; -----------------------------------------------------------------------------
+PUBLIC _main_print_wrapped_ram
+_main_print_wrapped_ram:
+    ; Convertir UTF-8 a ASCII in-place antes de procesar
+    call _utf8_to_ascii     ; HL se preserva (fastcall, mismo puntero)
+
 PUBLIC _main_print_wrapped_clean
 _main_print_wrapped_clean:
     ld a, (_overlay_mode)
     or a
     ret nz
-    jr mpwr_loop
-
-PUBLIC _main_print_wrapped_ram
-_main_print_wrapped_ram:
-    ld a, (_overlay_mode)
-    or a
-    ret nz
-
-    ; Convertir UTF-8 a ASCII in-place antes de procesar
-    call _utf8_to_ascii     ; HL se preserva (fastcall, mismo puntero)
 
 mpwr_loop:
     ld a, (hl)
@@ -337,8 +573,10 @@ mpwr_loop:
     jp z, mp_wrap_reset
 
     ; Si estamos al final de l?nea, pasar a la siguiente SIN perder HL
+    ld a, (_pane_w)
+    ld c, a
     ld a, (_main_col)
-    cp 64
+    cp c
     jr c, mpwr_have_col
     push hl
     call _main_newline
@@ -351,129 +589,16 @@ mpwr_loop:
     ret z
 
 mpwr_have_col:
-    ; avail = 64 - main_col  -> B
-    cpl
-    add a, 65
-    ld b, a
+    call wrap_scan
 
-    ; DE = start
-    ld d, h
-    ld e, l
-
-    ld (mpwr_last_space), hl     ; start sentinel: none/first-space => hard cut
-
-mpwr_scan:
-    ld a, (hl)
-    or a
-    jr z, mpwr_cut_end
-
-    cp 32                        ; ' '
-    jr nz, mpwr_scan_next
-    ld (mpwr_last_space), hl
-
-mpwr_scan_next:
-    inc hl
-    djnz mpwr_scan
-
-    ; A complete exact-width string needs no word-boundary cut.
-    ld a, (hl)
-    or a
-    jr z, mpwr_cut_end
-
-    ; Alcanzados "avail" chars
-    ld b, h
-    ld c, l                      ; hard cutpoint / next_start
-    ld hl, (mpwr_last_space)     ; last usable space, or start sentinel
-
-    ; Si no hubo espacio usable (o el único espacio es el primero), hard cut
-    or a
-    sbc hl, de
-    jr z, mpwr_cut_hard_from_bc
-    add hl, de
-
-mpwr_use_space:
-    ; cutpoint = HL (espacio), next_start = HL+1
-    ld b, h
-    ld c, l
-    inc bc
-    jr mpwr_cut_common
-
-mpwr_cut_hard_from_bc:
-    ld h, b
-    ld l, c
-mpwr_cut_end:
-mpwr_cut_hard:
-    ; cutpoint = HL (NUL o start+avail), next_start = HL
-    ld b, h
-    ld c, l
-    ; fall through
-
-mpwr_cut_common:
-    ; Guardar char original y cortar temporalmente
-    ld a, (hl)
-    push af
-    xor a
-    ld (hl), a
-
-    push hl                      ; cutpoint
-    push bc                      ; next_start
-
-    ; Imprimir segmento (start = DE)
-    ; Fast path: si estamos al inicio de l?nea, usar print_line64_fast
+    ; Fast path: si estamos al inicio de linea, usar print_line64_fast
     ld a, (_main_col)
     or a
-    jr nz, mpwr_print_puts
+    call wrap_render
 
-    ; Set start byte offset from wrap_indent (0 if no indent)
-    ld a, (_wrap_indent)
-    rrca                         ; indent_bytes = wrap_indent / 2 (wrap_indent 0/6)
-    ld (_plf_start_byte), a
-
-    ; Args para _print_line64_fast: [y][start_lo][start_hi][attr]
-    ld a, (_current_attr)
-    ld b, a
-    ld c, d                      ; C = start_hi
-    push bc                      ; [start_hi][attr]
-
-    ld a, (_main_line)
-    ld c, a                      ; C = y
-    ld b, e                      ; B = start_lo
-    push bc                      ; [y][start_lo]
-
-    call _print_line64_fast
-
-    ; Limpiar 4 bytes de args
-    pop bc
-    pop bc
-    jr mpwr_print_done
-
-mpwr_print_puts:
-    ex de, hl
-    call _main_puts
-
-mpwr_print_done:
-    ; Restaurar next_start, cutpoint y char
-    pop hl                       ; HL = next_start
-    pop de                       ; DE = cutpoint
-    pop af
-    ld (de), a
-
-    ; Si termin? cadena, salir al finalize
-    ld a, (hl)
-    or a
-    jp z, mp_wrap_reset
-
-    ; Nueva l?nea para continuar SIN perder HL
-    push hl
-    call _main_newline
-    pop hl
-
-    ; Si la paginaci?n fue cancelada durante el pause, salir
-    ld a, (_main_col)
-    cp 64
-    ret z
-
-    jp mpwr_loop                 ; <-- era jr mpwr_loop
+    ld a, 64                     ; row done: the loop ends or starts a new one
+    ld (_main_col), a
+    jp mpwr_loop
 
 ; -----------------------------------------------------------------------------
 ; uint8_t names_render_grid(char *p) __z88dk_fastcall
@@ -530,8 +655,15 @@ nrg_fill_loop:
     djnz nrg_fill_loop
 
     inc c
-    bit 2, c
-    jr z, nrg_skip_spaces
+    ld a, (_pane_w)                 ; cells per row: (pane_w + 1) / 16 = 4 or 2
+    inc a
+    rrca
+    rrca
+    rrca
+    rrca
+    and 0x0F
+    cp c
+    jr nz, nrg_skip_spaces
 
     call nrg_flush
     jr z, nrg_cancel
@@ -556,24 +688,39 @@ nrg_cancel:
 nrg_flush:
     push hl
 
+    ld de, _temp_input
     ld a, (_theme_attrs + 11)        ; ATTR_MSG_NICK
-    ld b, a
-    ld c, 0x5D                       ; high(_temp_input)
-    push bc                         ; [str_hi][attr]
-    ld a, (_main_line)
     ld c, a
-    ld b, 0x36                       ; low(_temp_input)
-    push bc                         ; [y][str_lo]
-    call _print_line64_fast
-    pop bc
-    pop bc
+    ld a, (_pane_split)
+    or a
+    jr nz, nrg_flush_pane
+    ld a, (_main_line)
+    call plf_regs
 
+nrg_flush_nl:
     call _main_newline
     ld a, (_main_col)
     cp 64                           ; Z means pagination BREAK cancelled
 
     pop hl
     ret
+
+; A pane: the row, cut at the pane width, through main_puts in ATTR_MSG_NICK.
+nrg_flush_pane:
+    ld a, (_pane_w)
+    ld l, a
+    ld h, 0
+    add hl, de
+    ld (hl), 0
+    ld hl, _current_attr
+    ld a, (hl)
+    ld (hl), c
+    push af
+    ex de, hl
+    call _main_puts
+    pop af
+    ld (_current_attr), a
+    jr nrg_flush_nl
 
 ; -----------------------------------------------------------------------------
 ; uint8_t names_count_line(char *p) __z88dk_fastcall
@@ -617,131 +764,453 @@ _deferred_wrap_step:
     ret nz
     ld a, (_main_col)
     cp 64
-    jp z, dws_cancel
+    jp z, wrap_finished
+    ld hl, _pane_w
+    cp (hl)
+    jr c, dws_have_col
+    ld hl, (_deferred_wrap_p)
+    ld a, (hl)
+    or a
+    jr z, dws_finish_line        ; empty body: finish the full prefix only once
+    call _main_newline
+    ld a, (_main_col)
+    cp 64
+    jp z, wrap_finished
+
+dws_have_col:
+    ld hl, (_deferred_wrap_p)
+    call wrap_scan
 
     ld a, (_deferred_wrap_attr)
     ld (_current_attr), a
 
-    ld hl, (_deferred_wrap_p)
-    ld d, h
-    ld e, l                      ; DE = start
-    ld (mpwr_last_space), hl     ; start sentinel
-
     ld a, (_main_col)
-    cpl
-    add a, 65                    ; B = SCREEN_COLS - main_col
-    ld b, a
+    and 1
+    call wrap_render
 
-dws_scan:
-    ld a, b
-    or a
-    jr z, dws_scan_done
-    ld a, (hl)
-    or a
-    jr z, dws_scan_done
-    cp ' '
-    jr nz, dws_scan_next
-    ld (mpwr_last_space), hl
-dws_scan_next:
-    inc hl
-    djnz dws_scan
-
-dws_scan_done:
-    ld a, (hl)
-    or a
-    jr z, dws_cut_end
-
-    ld bc, (mpwr_last_space)
-    ld a, b
-    cp d
-    jr nz, dws_use_space
-    ld a, c
-    cp e
-    jr nz, dws_use_space
-
-    ; No usable space: cut at current HL, next is the same pointer.
-    ld b, h
-    ld c, l
-    jr dws_cut_common
-
-dws_use_space:
-    ; Cut at last usable space, continue at last_space + 1.
-    ld h, b
-    ld l, c
-    inc bc
-    jr dws_cut_common
-
-dws_cut_end:
-    ; End of string: cut at NUL and clear pending pointer after render.
-    ld bc, 0
-
-dws_cut_common:
-    ld a, (hl)
-    push af                      ; saved cut byte
-    xor a
-    ld (hl), a
-    push hl                      ; cutpoint
-    push bc                      ; next_start
-
-    ld a, (_main_col)
-    bit 0, a
-    jr nz, dws_print_puts
-
-    rrca
-    ld (_plf_start_byte), a
-
-    ; segment length = cut - start (low byte is enough, max 64)
-    ld a, l
-    sub e
-    push af
-
-    ; call print_line64_fast(main_line, start, current_attr)
-    ld a, (_current_attr)
-    ld b, a
-    ld c, d                      ; C = start_hi
-    push bc                      ; [start_hi][attr]
-    ld a, (_main_line)
-    ld c, a                      ; C = y
-    ld b, e                      ; B = start_lo
-    push bc                      ; [y][start_lo]
-    call _print_line64_fast
-    pop bc
-    pop bc
-
-    pop af                       ; A = segment length
-    ld hl, _main_col
-    add a, (hl)
-    ld (hl), a
-    jr dws_render_done
-
-dws_print_puts:
-    ld h, d
-    ld l, e
-    call _main_puts
-
-dws_render_done:
-    pop hl                       ; HL = next_start
-    pop de                       ; DE = cutpoint
-    pop af
-    ld (de), a
-
+    push hl                      ; next segment; DE is this segment's end
+    ld a, (_deferred_wrap_active)
+    bit 7, a
+    jr z, dws_no_highlight
+    ex de, hl
+    call _highlight_mention
+dws_no_highlight:
+    pop hl
     ld (_deferred_wrap_p), hl
-    ld a, h
-    or l
-    jr nz, dws_newline
-    xor a
-    ld (_deferred_wrap_active), a
-    ld (_wrap_indent), a
-
-dws_newline:
+    ld a, (hl)
+    or a
+dws_finish_line:
+    call z, wrap_finished
     jp _main_newline
 
-dws_cancel:
+wrap_finished:
     xor a
     ld (_deferred_wrap_active), a
     ld (_wrap_indent), a
     ret
+
+; HL=end of this segment. Full pkt_txt stays live until deferred output ends.
+; Clip matches to this row and coalesce overlaps before XORing each pixel once.
+_highlight_mention:
+    push ix
+    push iy
+    push hl
+    ld ix,0
+    add ix,sp                    ; (IX)=end, (IX-2)=nickname length
+    ld iy,(_deferred_wrap_p)      ; first character not yet inverted
+    ld hl,_irc_nick
+    call _st_strlen
+    push hl
+    ld hl,(_pkt_txt)
+mention_find:
+    ld de,_irc_nick
+    push de
+    push hl
+    call _st_stristr
+    ld a,h
+    or l
+    jr z,mention_find_done
+    push hl
+    ld e,(ix+0)
+    ld d,(ix+1)
+    or a
+    sbc hl,de
+    pop hl
+    jr nc,mention_find_done
+    push hl                      ; next search starts at match+1
+    ld c,(ix-2)
+    ld b,0
+    add hl,bc
+    push hl
+    or a
+    sbc hl,de
+    pop hl
+    jr c,mention_stop_ready
+    ex de,hl
+mention_stop_ready:
+    push hl
+    push iy
+    pop de
+    or a
+    sbc hl,de
+    pop hl
+    jr c,mention_find_next
+    jr z,mention_find_next
+    pop bc
+    push bc
+    push hl
+    ld h,d
+    ld l,e
+    or a
+    sbc hl,bc
+    jr nc,mention_start_ready
+    ld d,b
+    ld e,c
+mention_start_ready:
+    pop hl
+    push hl                      ; clipped stop becomes the next painted limit
+    ld a,(_main_col)
+    sub (ix+0)
+    ld c,a
+    add a,l
+    ld h,a
+    ld a,c
+    add a,e
+    ld l,a
+    call _invert_mention_span
+    pop iy
+mention_find_next:
+    pop hl
+    inc hl
+    jr mention_find
+mention_find_done:
+    ld sp,ix
+    pop hl
+    pop iy
+    pop ix
+    ret
+
+; L/H: first/end logical columns. XOR exact 4px cells, preserving attributes.
+PUBLIC _invert_mention_span
+_invert_mention_span:
+    ld c,l
+    ld b,h
+    ld a,b
+    sub c
+    ret z
+    ld b,a
+    ld a,(_main_line)
+    call _compute_screen_base
+    ld a,(_pane_x0)
+    add a,c
+    srl a
+    add a,l
+    ld l,a
+    ld e,0xF0
+    bit 0,c
+    jr z,mention_column
+    ld e,0x0F
+mention_column:
+    push bc
+    push hl
+    ld b,8
+mention_scanline:
+    ld a,(hl)
+    xor e
+    ld (hl),a
+    inc h
+    djnz mention_scanline
+    pop hl
+    ld a,e
+    cpl
+    ld e,a
+    cp 0xF0
+    jr nz,mention_next_column
+    inc l
+mention_next_column:
+    pop bc
+    djnz mention_column
+    ret
     
+; -----------------------------------------------------------------------------
+; Split view routing.
+; uint8_t pane_show(uint8_t idx) __z88dk_fastcall: L = 1 when window idx is on
+; screen (normal mode: the current window; split view: either pane's window,
+; whose output context it then makes live), else L = 0 and nothing changes.
+; void pane_restore(void): back to the focused pane's context, unless a
+; deferred wrap is still printing in the other one.
+; A context is main_line, main_col, wrap_indent and last_ts_hour/minute
+; (exchanged with pane_saved) plus pane_x0/pane_w, which follow pane_cur.
+; -----------------------------------------------------------------------------
+PUBLIC _pane_show
+PUBLIC _pane_restore
+EXTERN _pane_win
+EXTERN _pane_focus
+EXTERN _pane_cur
+EXTERN _pane_saved
+EXTERN _current_channel_idx
+_pane_show:
+    ld a, (_pane_split)
+    or a
+    ld a, l
+    jr nz, psh_split
+    ld hl, _current_channel_idx
+    cp (hl)
+    ld l, 0
+    ret nz
+    inc l
+    ret
+psh_split:
+    ld hl, _pane_win
+    ld c, 0
+    cp (hl)
+    jr z, psh_found
+    inc hl
+    inc c
+    cp (hl)
+    ld l, 0
+    ret nz
+psh_found:
+    ld a, (_pane_cur)
+    cp c
+    call nz, pane_swap
+    ld l, 1
+    ret
+
+_pane_restore:
+    ld a, (_deferred_wrap_active)
+    or a
+    ret nz
+    ld a, (_pane_focus)
+    ld hl, _pane_cur
+    cp (hl)
+    ret z
+pane_swap:
+    ld hl, pane_live
+    ld de, _pane_saved
+    ld b, 5
+pswap_var:
+    ld a, (de)
+    ld c, (hl)
+    ld (hl), a
+    ld a, c
+    ld (de), a
+    inc hl
+    inc de
+    djnz pswap_var
+    ld hl, _pane_cur
+    ld a, (hl)
+    xor 1
+    ld (hl), a
+    add a, 31
+    ld (_pane_w), a         ; left 31, right 32
+    and 0x20
+    ld (_pane_x0), a        ; left 0, right 32
+    ret
+
+SECTION data_compiler
+PUBLIC _main_line, _main_col, _wrap_indent, _last_ts_hour, _last_ts_minute
+pane_live:
+_main_line:      defb 3
+_main_col:       defb 0
+_wrap_indent:    defb 0
+_last_ts_hour:   defb 0xFF
+_last_ts_minute: defb 0xFF
+SECTION code_user
+
+; -----------------------------------------------------------------------------
+; Message catalog (tools/msg_catalog.py). A string pointer below
+; CAT_LIMIT_HI*256 is the SPECTALK.DAT offset of a cold BPE string; copy its
+; CAT_MAX bytes into cat_buf from RAM only: Next's DAT pages, the 128K copy in
+; banks 1/3/7 (_dat_ram), or a 48K's copy in divMMC bank 14 (bit 1 of
+; _dmc_bank_ok, SPCTLK8 entry 5). Printing never calls esxDOS: without any of
+; those copies, or once bank 14 loses its signature, the string is empty.
+; const char *cat_get(const char *s) __z88dk_fastcall: s itself unless it is
+; a catalog reference (main_puts, nb, notify). cat_fetch: HL = DAT offset.
+; Out: HL = cat_buf. Clobbers AF, BC, DE.
+; cmd_page_fetch: the same for one command-table page (src/user_cmds.c), with
+; BC = divMMC port and page delta of its 48K window (tools/cmd_table.py).
+; Spectranext reads the copy that SPCTLK8 entry 5 left in the free tail of the
+; server log SRAM page (_cat_page, DAT offset o at MM_SPXN_CAT_HI * 256 + o).
+; Binding the DAT at print time would close whichever XFS file is active
+; (_spxn_xfs_use_keep): without that page the string is empty.
+; -----------------------------------------------------------------------------
+defc CAT_LIMIT_HI = 0x08
+defc CAT_MAX = 40
+PUBLIC _cat_get
+_cat_get:
+    ld a, h
+    cp CAT_LIMIT_HI
+    ret nc
+IFDEF SPECTALK_NEXT
+EXTERN next_dat_copy
+cat_fetch:
+    inc hl                      ; the stream starts after its 2-byte length
+    inc hl
+    ld de, cat_buf
+    ld bc, CAT_MAX
+    call next_dat_copy
+ELSE
+IFDEF SPECTALK_SPECTRANEXT
+; Printing may run inside an overlay (ROM held, Page B = _spxn_overlay_page,
+; restored as frame_wait does) or outside one. Foreground DI contract.
+EXTERN _spxn_rom_held, _spxn_overlay_page
+cat_fetch:
+    xor a
+    ld (cat_buf), a
+    ld a, (_cat_page)
+    or a
+    jr z, cat_ret
+    ld a, h
+    add a, MM_SPXN_CAT_HI
+    ld h, a
+    ld (cat_src + 1), hl
+    di
+    ld a, (_spxn_rom_held)
+    or a
+    push af
+    jr nz, cat_mapped
+    call SPXN_PAGEIN
+cat_mapped:
+    ld a, (_cat_page)
+    call SPXN_SET_PAGE_B
+cat_src:
+    ld hl, 0
+    ld de, cat_buf
+    ld bc, CAT_MAX
+    ldir
+    pop af
+    jr z, cat_out
+    ld a, (_spxn_overlay_page)
+    call SPXN_SET_PAGE_B
+    jr cat_ret
+cat_out:
+    call SPXN_PAGEOUT
+cat_ret:
+ELSE
+IFDEF SPECTALK_CLASSIC128
+cat_fetch:
+    xor a
+    ld (cat_buf), a
+    ld a, (_dat_ram)
+    dec a
+    jr nz, cat_ret
+    ld a, h
+    add a, 0xC0                 ; 128K: DAT offset o < $4000 at $C000 + o
+    ld h, a
+    ld a, MM_128_PORT_DAT0
+    ld de, cat_buf
+    ld bc, CAT_MAX
+    call ovl_bank_fetch
+cat_ret:
+ELSE
+EXTERN _dmc_bank_ok, dmc_copy
+defc CAT_DMC_PAGE = (MM_DMC_CAT_HI * 256 - MM_DMC_CAT_DAT) / 256
+cat_fetch:
+    ld bc, MM_DMC_PORT_CAT * 256 + CAT_DMC_PAGE
+cat_fetch_bc:
+    xor a
+    ld (cat_buf), a
+    ld a, h
+    add a, c                    ; 48K: catalog o at $3600 + o in bank 14
+    ld h, a
+    ld a, (_dmc_bank_ok)
+    bit 1, a
+    jr z, cat_ret
+    ld a, b
+    ld de, cat_buf
+    ld bc, CAT_MAX
+    call dmc_copy               ; CF: bank lost its signature
+    jr nc, cat_ret
+    xor a
+    ld (cat_buf), a
+cat_ret:
+ENDIF
+ENDIF
+ENDIF
+    ld hl, cat_buf
+    ret
+
+PUBLIC cmd_page_fetch
+IFDEF SPECTALK_NEXT
+defc cmd_page_fetch = cat_fetch
+ELSE
+; Command pages must never come back empty: without a RAM copy (48K without
+; divMMC RAM, 128K without the DAT in banks 1/3/7, Spectranext without its
+; SRAM page), or after bank 13 lost its signature, the page comes from
+; SPECTALK.DAT on the SD or XFS. A failed read leaves $FF, the end of the
+; chain. A page counts only if the seek succeeded and all CAT_MAX bytes
+; arrived: anything else is the end of the chain, never stale or foreign
+; bytes parsed as records. Spectranext: the lookup never runs inside an
+; overlay or with another XFS file in use, the DAT must have been bound, and
+; its handle is left detached again. These XFS entries do not use the directory
+; scratch, so the input cache that backs it up stays valid (only freplace,
+; in SPCTLK4, runs xfs_scratch_preserve).
+cmd_page_fetch:
+    push hl
+EXTERN _esx_buf, _esx_count, _esx_fread, _esx_result
+IFDEF SPECTALK_CLASSIC48
+    call cat_fetch_bc
+ELSE
+    call cat_fetch
+ENDIF
+    pop de
+    ld a, (hl)
+    or a
+    ret nz
+    dec a
+    ld (hl), a
+    push de
+    call _dat_open
+    pop hl
+IFDEF SPECTALK_SPECTRANEXT
+    ld a, (_esx_handle)
+    or a
+    jr z, cmd_page_ret          ; not bound: touch no file
+ENDIF
+    call _esx_fseek_set
+    dec l
+    jr nz, cmd_page_close
+    ld hl, cat_buf
+    ld (_esx_buf), hl
+    ld hl, CAT_MAX
+    ld (_esx_count), hl
+    call _esx_fread
+    ld a, (_esx_result)         ; never above the CAT_MAX asked for
+    cp CAT_MAX
+    jr z, cmd_page_close
+    ld a, $FF
+    ld (cat_buf), a
+cmd_page_close:
+IFDEF SPECTALK_SPECTRANEXT
+    call _esx_fclose
+cmd_page_ret:
+ELSE
+    call _input_cache_invalidate    ; esxDOS may reuse the Printer Buffer
+ENDIF
+    ld hl, cat_buf
+    ret
+ENDIF
+
+IFDEF SPECTALK_NEXT
+SECTION bss_user
+cat_buf:    defs CAT_MAX
+SECTION code_user
+ELSE
+IFDEF SPECTALK_SPECTRANEXT
+SECTION bss_user
+PUBLIC _cat_page
+cat_buf:    defs CAT_MAX
+_cat_page:  defs 1                  ; SRAM page holding the DAT copy, 0: none
+SECTION code_user
+ELSE
+defc cat_buf = MM_SYSVAR_B          ; transient: free ROM system variables
+IF CAT_MAX > MM_SYSVAR_B_SIZE
+    defb 1 / 0
+ENDIF
+ENDIF
+ENDIF
+
 ; -----------------------------------------------------------------------------
 ; void main_puts(const char *s) __z88dk_fastcall
 ; Imprime una cadena usando la versi?n optimizada de putc.
@@ -756,35 +1225,55 @@ _main_puts:
     ld a, (_overlay_mode)
     or a
     ret nz
-
-    ; Fast path for plain ASCII chunks starting on an even column.
-    ; Odd-column starts keep the old path; special tails resume slow after
-    ; any safe even prefix has been rendered.
+    call _cat_get               ; catalog reference -> cat_buf
+    ; Fast path for plain ASCII chunks. If starting on an odd column with a
+    ; printable ASCII byte, emit that first character to align to an even
+    ; column so the rest of the chunk can use _print_line64_fast.
+    ld a, (_pane_w)
+    ld c, a
     ld a, (_main_col)
-    bit 0, a
-    jr nz, puts_slow_entry
-    cp 64
+    cp c
     jr nc, puts_slow_entry
-
-    ld c, a              ; C = start column
+    bit 0, a
+    jr z, puts_even_start
+    ld a, (hl)
+    cp 32
+    jr c, puts_slow_entry
+    cp 135
+    jr nc, puts_slow_entry
+    ld b, a
+    ld a, (_main_col)
+    push hl
+    call mputc_no_wrap
+    pop hl
+    inc hl
+    ld a, (_main_col)
+puts_even_start:
+    ld c, a                     ; C = start column in pane (even)
+    ld a, (_pane_w)
+    and 0xFE                    ; 64, 32, or 30 (leaves byte 15 divider intact)
+    sub c
+    jr c, puts_slow_entry
+    cp 4
+    jr c, puts_slow_entry
+    push bc                     ; save C = start column in pane
+    ld c, a                     ; C = max even chars in this pane (>= 4)
     ld d, h
-    ld e, l              ; DE = original string
-    ld b, 0              ; B = visible byte count
+    ld e, l                     ; DE = original string
+    ld b, 0                     ; B = visible byte count
 puts_fast_scan:
     ld a, (hl)
     or a
     jr z, puts_fast_ready
     cp 32
     jr c, puts_fast_segment
-    cp 128
+    cp 135
     jr nc, puts_fast_segment
     inc b
-    ld a, b
-    add a, c
-    cp 65
-    jr nc, puts_fast_wrap_segment
     inc hl
-    jr puts_fast_scan
+    ld a, b
+    cp c
+    jr c, puts_fast_scan
 
 puts_fast_ready:
 puts_fast_segment:
@@ -795,15 +1284,16 @@ puts_fast_segment:
     jr z, puts_fast_segment_even
     dec b
     dec hl
-    ld a, b
-    cp 4
-    jr c, puts_fast_fallback
 
 puts_fast_segment_even:
-    push hl              ; tail pointer for slow path, or NUL for done
+    ld a, b                     ; A = pair char count (even, >= 4)
+    pop bc                      ; C = start column in pane
+    push hl                     ; tail pointer for slow path, or NUL for done
+    ld b, a                     ; B = visible char count
 
-    ld a, c
-    rrca                 ; even column -> byte offset
+    ld a, (_pane_x0)
+    add a, c
+    rrca                        ; even absolute column -> byte offset
     ld (_plf_start_byte), a
     ld a, b
     srl a
@@ -811,19 +1301,9 @@ puts_fast_segment_even:
 
     ld a, c
     add a, b
-    push af              ; final main_col
+    push af                     ; final main_col
 
-    ld a, (_current_attr)
-    ld b, a
-    ld c, d
-    push bc              ; [str_hi][attr]
-    ld a, (_main_line)
-    ld c, a
-    ld b, e
-    push bc              ; [y][str_lo]
-    call _print_line64_fast
-    pop bc
-    pop bc
+    call plf_main_cur
     pop af
     ld (_main_col), a
     pop hl
@@ -832,11 +1312,8 @@ puts_fast_segment_even:
     ret z
     jp puts_slow_entry
 
-puts_fast_wrap_segment:
-    dec b                ; current char would wrap; leave it for slow path
-    jr puts_fast_segment
-
 puts_fast_fallback:
+    pop bc
     ld h, d
     ld l, e
 
@@ -858,21 +1335,31 @@ puts_slow_entry:
     ld a, (_main_col)
     ld b, a             ; B = col
 
+puts_bpe_drained:
+    ; Empty BPE stack: literals continue straight with the original stream.
+    ld hl, puts_opt_loop
+    ld (puts_opt_cont + 1), hl
+
 puts_opt_loop:
     ld a, (de)
+    inc de
+    ld h, 0                ; original stream starts at expansion depth zero
     or a
-    jp z, puts_bpe_pop  ; 0x00: end of string or end of BPE dict entry
+    jp z, puts_opt_done
 
-    cp 0x80
-    jp nc, puts_bpe_expand ; >= 0x80: BPE token, expand from dictionary
+puts_opt_dispatch:
+    cp 0x87
+    jp nc, puts_high       ; >= 0x87: BPE token or runtime non-ASCII (0x80..0x86 are glyphs)
 
     cp 10
     jr z, puts_opt_nl   ; '\n' -> newline
 
-    ; Chequear wrap
+    ; Wrap at the pane width (64 outside split view)
     ld h, a             ; H = caracter (temporal)
-    bit 6, b
-    jr nz, puts_opt_wrap
+    ld a, (_pane_w)
+    dec a
+    cp b
+    jr c, puts_opt_wrap
     
 puts_opt_emit:
     ; --- Inline space fast path (skip unpack_glyph + full render) ---
@@ -900,7 +1387,8 @@ puts_opt_space_cached:
 
 puts_opt_char:
     ; Emitir caracter normal sin re-cargar globals
-    ld a, b
+    ld a, (_pane_x0)
+    add a, b
     ld (_g_ps64_col), a
     ld l, h             ; L = caracter para print_str64_char
     push bc
@@ -911,8 +1399,10 @@ puts_opt_char:
 
 puts_opt_next:
     inc b                ; main_col++
-    inc de               ; next char
-    jr puts_opt_loop
+puts_opt_cont:
+    ; SMC target: puts_opt_loop only while bpe_rsp is empty; every expansion
+    ; patches puts_bpe_pop, which re-checks bpe_rsp before restoring the loop.
+    jp puts_opt_loop
 
 puts_opt_wrap:
     ; Necesitamos wrap - sincronizar y llamar main_newline
@@ -936,8 +1426,7 @@ puts_opt_nl:
     pop de
     call puts_reload_nl
     ret nz
-    inc de
-    jr puts_opt_loop
+    jp puts_opt_cont
 
 puts_reload_nl:
     ; Shared reload after newline (main_newline clobbers BC)
@@ -951,64 +1440,115 @@ puts_reload_nl:
     bit 6, b
     ret
 
+; --- Bytes >= 0x87 ---
+; Inside an expansion (H = depth > 0) they are dictionary tokens. From the
+; original stream they are tokens only when the string is a resident BPE
+; constant (__CODE_head..__DATA_head) or catalog text in cat_buf. Any other
+; string is runtime text (server data, nicks, channels), whose non-ASCII bytes
+; must never index the dictionary: a lead byte prints '?' and continuation
+; bytes are dropped, as utf8_to_ascii does. Stateless, so nested main_puts
+; calls (pagination) keep working.
+EXTERN __CODE_head, __DATA_head
+puts_high:
+    inc h
+    dec h
+    jp nz, puts_bpe_expand
+    push af
+    push de
+    dec de                  ; DE = address of this byte
+    ld hl, __DATA_head - 1
+    or a
+    sbc hl, de              ; CF: at or above __DATA_head
+    jr c, puts_high_cat
+    ld hl, __CODE_head - 1
+    sbc hl, de              ; CF: at or above __CODE_head
+    jr c, puts_high_token
+puts_high_cat:
+    ld hl, cat_buf + CAT_MAX - 1
+    or a
+    sbc hl, de              ; CF: past cat_buf
+    jr c, puts_high_text
+    ld hl, cat_buf - 1
+    sbc hl, de              ; CF: inside cat_buf
+    jr c, puts_high_token
+puts_high_text:
+    pop de
+    pop af
+    ld h, 0
+    cp 0xC0
+    jp c, puts_opt_loop     ; continuation or C1 byte: dropped
+    ld a, '?'
+    jp puts_opt_dispatch
+puts_high_token:
+    pop de
+    pop af
+    ld h, 0
+    ; fall through
+
 ; --- BPE expansion for puts_opt ---
-; Token >= 0x80 found in A: push continuation (DE+1) to BPE stack,
-; set DE to dict entry (3 bytes: b1, b2, 0x00). Loop continues reading
-; from dict. On null, pops continuation and resumes original string.
+; DE stays at the next original-stream byte. Each fixed 2-byte BPE stack
+; frame holds the pending right operand and its depth; A/H dispatch the left.
 puts_bpe_expand:
     ; A = token, DE = current string position. Dictionary has 74 entries:
-    ; tokens 0x80..0xC9; higher bytes are invalid display input and are skipped.
+    ; tokens 0x87..0xD0; higher bytes are invalid display input and are skipped.
     ; B = main_col, C = current_attr ? MUST be preserved!
-    inc de                  ; advance past the token
-    cp 0xCA
-    jp nc, puts_opt_loop
+    cp 0xD1
+    jp nc, puts_bpe_pop
     push bc                 ; save B=col, C=attr
-    ; W8 fix: check rstack overflow before push (8 levels = 16 bytes)
-    ld c, a                 ; save token while comparing fixed-page rsp low byte
+    ld c, a
+    ld a, h
+    cp 8                    ; depth includes a pending right subtree
+    jr nc, puts_bpe_overflow
+    inc a
+    push af                 ; new depth, no original stream pointer spill
+    ld hl, puts_bpe_pop     ; operands may now be pending after each literal
+    ld (puts_opt_cont + 1), hl
     ld hl, (bpe_rsp)
     ld a, l
-    cp 0xE3                 ; low byte of bpe_rstack + 16
-    jr nc, puts_bpe_overflow
+    cp (bpe_rstack + 16) & 0xFF ; full-stack low byte
+    jr nc, puts_bpe_overflow_depth
     ld a, c                 ; restore token
-    ; Push continuation address (DE) onto BPE return stack
-    ld (hl), e
-    inc hl
-    ld (hl), d
-    inc hl
-    ld (bpe_rsp), hl
-    ; Calculate dict entry address: bpe_dict + (token - 0x80) * 3
-    sub 0x80
+    ; Calculate packed pair address: bpe_dict + (token - 0x87) * 2.
+    sub 0x87
     ld l, a
     ld h, 0
-    ld c, l
-    ld b, h                 ; BC = (token - 0x80) ? temp, will restore
-    add hl, hl              ; HL = * 2
-    add hl, bc              ; HL = * 3
+    add hl, hl
     ld bc, bpe_dict
     add hl, bc
-    ex de, hl               ; DE = &bpe_dict[(token-0x80)*3]
-    pop bc                  ; restore B=col, C=attr
-    jp puts_opt_loop         ; continue reading from dict entry
+    ld c, (hl)              ; left operand
+    inc hl
+    ld b, (hl)              ; right operand
+    pop af                  ; new depth
+    ld hl, (bpe_rsp)
+    ld (hl), b
+    inc hl
+    ld (hl), a
+    inc hl
+    ld (bpe_rsp), hl
+    ld h, a
+    ld a, c
+    pop bc
+    jp puts_opt_dispatch
 
+puts_bpe_overflow_depth:
+    pop af
 puts_bpe_overflow:
-    ; W8: rstack full ? treat token as literal '?', skip it
-    pop bc                  ; restore B=col, C=attr
-    jp puts_opt_loop         ; continue with DE (already advanced past token)
+    pop bc                  ; skip invalid/deeper token, retaining other operands
+    jp puts_bpe_pop
 
 puts_bpe_pop:
-    ; Null byte hit: end of string or end of BPE dict entry
-    ; Check if BPE stack has entries
     ld hl, (bpe_rsp)
     ld a, l
-    cp 0xD3                 ; low byte of bpe_rstack
-    jr z, puts_opt_done     ; stack empty -> real end of string
-    ; Pop continuation address from BPE stack
+    cp bpe_rstack & 0xFF    ; empty-stack low byte
+    jp z, puts_bpe_drained  ; no pending operands: resume the original stream
     dec hl
-    ld d, (hl)
+    ld a, (hl)              ; expansion depth of the right operand
     dec hl
-    ld e, (hl)
     ld (bpe_rsp), hl
-    jp puts_opt_loop         ; resume original string
+    ld l, (hl)              ; pending right operand; pointer no longer needed
+    ld h, a
+    ld a, l
+    jp puts_opt_dispatch
 
 puts_opt_done:
     ; Sincronizar main_col de vuelta
@@ -1064,18 +1604,212 @@ ign_loop:
     ret
     
 ign_skip:
-    ; Avanzar DE + 16 (tama?o fijo de cada entrada en ignore_list)
+    ; Avanzar DE + 16 (tama?o fijo de cada entrada en ignore_list).
+    ; The list never crosses a page (checked below), so D stays fixed.
     ld a, e
     add a, 16
     ld e, a
-    jr nc, ign_next
-    inc d
-    
-ign_next:
     djnz ign_loop       ; Siguiente iteraci?n
-    
+
 ign_fail:
+crf_fallback:           ; also _chat_row_fast's fallback: L = 0
     ld l, 0
     ret
 
+IF (MM_IGNORE_BASE & 0xFF) + (MM_USER_MODE - MM_IGNORE_BASE) > 0x100
+    defb 1 / 0          ; ignore list would cross a page: restore the carry
+ENDIF
 
+
+
+; One ASCII channel row (called after routing/CTCP/mention checks).
+; Return L=1 when rendered, L=0 for the original deferred path. Preserve IX/IY.
+; Mainline DI only. temp_input is notification scratch; line_buffer keeps the
+; active editor. Bytes 65..69 hold prefix/end/attributes/length until newline.
+; The parser-owned rx_last_len rejects long bodies before copying. Alto,
+; pagination, nonzero column, BPE and control bytes use the original path.
+; Guard every fallback before changing visible output or timestamp state.
+PUBLIC _chat_row_fast
+EXTERN _pkt_usr
+EXTERN _pkt_txt
+EXTERN _temp_input
+EXTERN _current_theme
+EXTERN _rx_line
+EXTERN _rx_last_len
+EXTERN _format_hhmm
+EXTERN _set_nick_color
+EXTERN _set_attr_chan
+_chat_row_fast:
+    ld l,0
+    ld a,(_overlay_mode)
+    or a
+    ret nz
+    ld a,(_pane_split)
+    or a
+    ret nz
+    ld a,(_main_col)
+    or a
+    ret nz
+    ld a,(_pagination_active)
+    or a
+    ret nz
+    ld a,(_current_theme)
+    cp 4
+    ret z
+    ; Parser length bounds the body without scanning long messages.
+    ld hl,(_rx_last_len)
+    ld de,_rx_line
+    add hl,de
+    ld de,(_pkt_txt)
+    or a
+    sbc hl,de
+    ld a,h
+    or a
+    jr nz,crf_fallback
+    ld a,l
+    cp 63
+    jr nc,crf_fallback
+    ld c,a
+    ld de,_temp_input
+    ld b,64
+    ld a,(_show_timestamps)
+    or a
+    jr z,crf_no_time
+    ld de,_temp_input+6
+    ld b,58
+    ld a,6
+crf_no_time:
+    ld (_temp_input+65),a
+    ld hl,(_pkt_usr)
+    call crf_copy
+    jr c,crf_fallback
+    ld a,b
+    cp 3
+    jr c,crf_fallback
+    ld a,'>'
+    ld (de),a
+    inc de
+    ld a,' '
+    ld (de),a
+    inc de
+    dec b
+    dec b
+    ld a,64
+    sub b
+    ld (_temp_input+66),a
+    ld a,b
+    cp c
+    jr c,crf_fallback
+    ld hl,(_pkt_txt)
+    call crf_copy
+    jr c,crf_fallback
+    xor a
+    ld (de),a
+    ld a,64
+    sub b
+    ld (_temp_input+69),a
+crf_render:
+    ld a,(_theme_attrs+2)
+    ld (_deferred_wrap_attr),a
+    ld (_temp_input+67),a
+    ld a,(_temp_input+65)
+    or a
+    jr z,crf_prefix_ready
+    ld a,(_show_timestamps)
+    cp 2
+    jr nz,crf_time
+    call ts_check_update
+    jr nz,crf_time
+    ld hl,_temp_input
+    ld b,6
+crf_blank_time:
+    ld (hl),' '
+    inc hl
+    djnz crf_blank_time
+    jr crf_prefix_ready
+crf_time:
+    ld hl,_temp_input
+    call _format_hhmm
+    ld (hl),' '
+    ld a,(_theme_attrs+12)
+    ld (_temp_input+67),a
+crf_prefix_ready:
+    ld hl,(_pkt_usr)
+    call _set_nick_color
+    ld a,(_current_attr)
+    ld (_temp_input+68),a
+    call _set_attr_chan
+    ; An odd body start formerly used main_puts: keep its untouched tail.
+    ld a,(_temp_input+66)
+    and 1
+    jr z,crf_full_row
+    ld a,(_temp_input+69)
+    srl a
+    ld (_plf_pair_count),a
+crf_full_row:
+    ld de,_temp_input
+    call plf_main_cur
+    ld a,(_temp_input+66)
+    ld b,a
+    ld a,(_temp_input+69)
+    and b
+    and 1
+    jr z,crf_attributes
+    ; Last even-column glyph must preserve its neighbour's right nibble.
+    ld a,(_temp_input+69)
+    dec a
+    ld (_main_col),a
+    ld e,a
+    ld d,0
+    ld hl,_temp_input
+    add hl,de
+    ld l,(hl)
+    call _main_putc
+crf_attributes:
+    ld a,(_main_line)
+    call _compute_attr_base
+    ld a,(_temp_input+65)
+    or a
+    jr z,crf_nick_attrs
+    ld a,(_temp_input+67)
+    ld (hl),a
+    inc hl
+    ld (hl),a
+    inc hl
+    ld (hl),a
+    inc hl
+crf_nick_attrs:
+    ld a,(_temp_input+65)
+    ld c,a
+    ld a,(_temp_input+66)
+    sub c
+    rra                     ; no borrow: floor(nickname columns / 2)
+    ld b,a
+    ld a,(_temp_input+68)
+crf_attr_loop:
+    ld (hl),a
+    inc hl
+    djnz crf_attr_loop
+    call wrap_finished
+    call _main_newline
+    ld l,1
+    ret
+crf_copy:
+    ld a,(hl)
+    or a
+    ret z
+    cp 32
+    ret c
+    cp 135
+    jr nc,crf_bad
+    inc b
+    dec b
+    jr z,crf_bad
+    ld (de),a
+    inc hl
+    inc de
+    dec b
+    jr crf_copy
+crf_bad:
+    scf
+    ret

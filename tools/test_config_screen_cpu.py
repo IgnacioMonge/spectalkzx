@@ -92,7 +92,7 @@ def main():
     parser.add_argument("folder", type=Path)
     args = parser.parse_args()
     symbols, memory = load(args.folder)
-    font, end = symbols["font_lut"], symbols["bpe_dict"] + 222
+    font, end = symbols["font_lut"], symbols.get("_bpe_dict_end", symbols["bpe_dict"] + 222)
     memory[font:end] = (args.folder / "SPECTALK.DAT").read_bytes()[: end - font]
     cpu = "z80n" if "_next_uart_status" in symbols else "z80"
     flags = (
@@ -149,6 +149,7 @@ def main():
                 _bookmark_active_slot=0x83,
                 _autoaway_minutes=15,
                 _current_theme=1,
+                _font_alt=1,
                 _show_timestamps=2,
                 _sntp_tz=-5,
             ),
@@ -166,7 +167,7 @@ def main():
                 ("pass=", "set", "authcmd=", "pending"),
                 ("autoconnect=", "on", "autojoin=", "off"),
                 ("bookmark=", "3+autojoin", "autoaway=", "15m"),
-                ("theme=", "1", "timestamps=", "smart"),
+                ("theme/font=", "1 / bow", "timestamps=", "smart"),
                 ("nickcolor=", "on", "traffic=", "off"),
                 ("divider=", "on", "notif=", "on"),
                 ("beep=", "on", "click=", "off"),

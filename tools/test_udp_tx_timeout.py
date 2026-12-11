@@ -45,6 +45,12 @@ def main():
         scf
         ret""") in sender
     assert words("out (c), l or a ret") in sender
+    native = sender.split("IFDEF SPECTALK_NEXT", 1)[1].split("ELSE", 1)[0]
+    assert "call _next_uart_status bit 6, a jr nz, udp_uart_fault" in native
+    assert native.index("jr nz, udp_uart_fault") < native.index("out (c), l")
+    receiver = block(source, "udp_uart_read:", "convert_ntp_time:")
+    assert "call uartRead push af ld a, (_next_uart_gap) or a" in receiver
+    assert "ld (_next_uart_gap)," not in receiver, "raw reads must not clear transaction invalidation"
     assert words("call udp_uart_send pop hl ret c inc hl") in strings
 
     for snippet in (
@@ -61,7 +67,21 @@ def main():
 
     assert close.count("call udp_send_string") == 1
     assert "call udp_send_string jp c, udp_tx_fatal" in close
-    assert len(re.findall(r"\b(?:jr|jp) c, udp_tx_fatal\b", words(source))) == 9
+    native_commit = words(source.split('udp_store_ts:', 1)[1]).split('IFDEF SPECTALK_NEXT', 1)[1].split('ELSE', 1)[0]
+    assert words('''ld b, e call read_budget_reset udp_read_tail:
+        push bc call read_byte_budget pop bc jp nc, udp_fail_ipd
+        djnz udp_read_tail ld hl, cmd_cipclose''') in native_commit
+    assert words('''ld hl, cmd_cipclose
+        call udp_send_string
+        jp c, udp_tx_fatal
+        ld bc, UDP_UART_TX_STATUS
+        call _next_uart_status
+        bit 6, a
+        jp nz, udp_tx_fatal
+        call convert_ntp_time
+        jr c, udp_fail_dns
+        call commit_ntp_time''') in native_commit
+    assert len(re.findall(r"\b(?:jr|jp) c, udp_tx_fatal\b", words(source))) == 10
     assert "udp_fail_send" not in source
 
     for snippet in (
@@ -77,7 +97,7 @@ def main():
     guard = "clock_sync_fallback(); if (connection_state < STATE_WIFI_OK) { ui_err(S_FAIL); goto connect_cleanup; }"
     assert words(guard) in connect
     assert source.count("call udp_uart_send") == 3
-    assert source.count("call udp_send_string") == 6
+    assert source.count("call udp_send_string") == 7
 
     assert model_send(0) == (True, 1)
     assert model_send(191) == (True, 192)

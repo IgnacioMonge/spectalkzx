@@ -53,6 +53,24 @@ def main():
     packets = [deltas[i:i + packet_size] for i in range(0, len(deltas), packet_size)]
     assert len(packets) == bpe.EARTH_FRAME_COUNT
     assert all(valid_packet(item) for item in packets)
+    compact = bpe.load_earth_assets(compact=True)[3]
+    cursor = 0
+    for padded in packets:
+        frame_len = int.from_bytes(padded[:2], 'little')
+        length = 3 + frame_len + padded[2 + frame_len]
+        assert compact[cursor:cursor + length] == padded[:length]
+        cursor += length
+    assert cursor == len(compact) < len(deltas)
+
+    from wire_earth import assets, wire_masks
+    from about_earth_polish import encode_delta, apply_delta
+    frames, _, _ = assets()
+    masks = wire_masks(frames)
+    patches = [encode_delta(masks[n % 4], frame) for n, frame in enumerate(frames)]
+    assert all(valid_delta(patch, 608) and apply_delta(masks[n % 4], patch) == frame
+               for n, (patch, frame) in enumerate(zip(patches, frames)))
+    assert max(map(len, patches)) <= 512
+    assert sum(map(len, masks + patches)) < sum(map(len, frames))
 
     assert valid_packet(packet(bytes((127, 127, 127, 127, 79, 0)), b"\0"))
     assert valid_packet(packet(b"\0", bytes((44, 0))))

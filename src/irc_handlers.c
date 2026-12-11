@@ -31,7 +31,12 @@ extern char pkt_empty[];
 
 // Friend accumulator for one NAMES (353→366) batch notification.
 // It must survive unrelated notifications interleaved by the server.
+// Classic: free ROM system variables (memory_map.inc MM_SYSVAR_A).
+#if defined(SPECTALK_NEXT) || defined(SPECTALK_SPECTRANEXT)
 static char names_friend_buf[47];
+#else
+extern char names_friend_buf[47];
+#endif
 extern uint8_t names_friend_pos;
 
 // =============================================================================
@@ -50,18 +55,10 @@ extern uint8_t friend_initial_match(char c) __z88dk_fastcall;
 extern char *nb_p;
 #define NB_END() (*nb_p = 0)
 
-static void nb(const char *s) __z88dk_fastcall
-{
-    char *end = temp_input + (notif_enabled ? 56 : LINE_BUFFER_SIZE - 1);
-    while (*s && nb_p < end) *nb_p++ = *s++;
-}
+extern void nb(const char *s) __z88dk_fastcall;
 
 // Init + first append in one call (saves ~6B per notification vs NB_START+nb)
-static void nb_init(const char *s) __z88dk_fastcall
-{
-    nb_p = temp_input;
-    nb(s);
-}
+extern void nb_init(const char *s) __z88dk_fastcall;
 
 static char *split_prefix_nick(char *prefix) __z88dk_fastcall ST_NAKED
 {
@@ -180,31 +177,48 @@ inc_bad:
     __endasm;
 }
 
+static void notify_nb(uint8_t attr) __z88dk_fastcall ST_NAKED
+{
+    (void)attr;
+    __asm
+    pop     de
+    ld      a, l
+    ld      hl, (_nb_p)
+    ld      (hl), 0
+    push    af
+    inc     sp
+    ld      hl, _temp_input
+    push    hl
+    push    de
+    jp      _notify
+    __endasm;
+}
+
 // Notify with prefix+value: replaces nb_init+nb+NB_END+notify at each call site
 static void notify2(const char *a, const char *b, uint8_t attr) __z88dk_callee
 {
     // Save b at end of temp_input — b may point into temp_input (user input)
     st_copy_n(temp_input + 64, b, 56);
-    nb_init(a); nb(temp_input + 64); NB_END();
-    notify(temp_input, attr);
+    nb_init(a); nb(temp_input + 64);
+    notify_nb(attr);
 }
 
 // 3-piece notification builder for stable strings/pointers already outside temp_input.
 static void notify3(const char *a, const char *b, const char *c, uint8_t attr) __z88dk_callee
 {
-    nb_init(a); nb(b); nb(c); NB_END();
-    notify(temp_input, attr);
+    nb_init(a); nb(b); nb(c);
+    notify_nb(attr);
 }
 
 // Helper: Marcar actividad en canales no activos (Deduplicated logic)
-static void mark_channel_activity(uint8_t idx) __z88dk_fastcall
-
+// Returns 1 if window idx is on screen (and selects its pane), else 0.
+static uint8_t mark_channel_activity(uint8_t idx) __z88dk_fastcall
 {
-    if ((uint8_t)idx != current_channel_idx) {
-        channels[idx].flags |= CH_FLAG_UNREAD;
-        other_channel_activity = 1;
-        status_bar_dirty = 1;
-    }
+    if (pane_show((uint8_t)idx)) return 1;
+    channels[idx].flags |= CH_FLAG_UNREAD;
+    other_channel_activity = 1;
+    status_bar_dirty = 1;
+    return 0;
 }
 
 // Helper: Mostrar razón entre paréntesis si existe y forzar salto
@@ -221,9 +235,22 @@ uint8_t is_tracked_friend(const char *nick) __z88dk_fastcall;
 // ASM helper: decrement channels[idx].user_count if > 0.
 void channel_dec_users(uint8_t idx) __z88dk_fastcall;
 
+// The 8-byte transient scratch of src/spectalk.c. CTCP TIME fills it right
+// before send_ctcp_reply(); the UART/socket send paths never touch it, and the
+// Classic RTC tick only uses it from the main loop. main_build.c includes this
+// file before spectalk.c: both definitions must stay token-identical, so the
+// preprocessor rejects any later change made to only one of them.
+#define FMT_BUF_ADDR 0x5BE7
+#define fmt_buf ((char *)FMT_BUF_ADDR)
+
+// After a reply, CTCP requests are dropped for this many clock ticks
+// (2 to 3 seconds): a CTCP flood cannot make us flood the server.
+#define CTCP_REPLY_SECONDS 3
+
 // Helper: Respuesta CTCP optimizada
 static void send_ctcp_reply(const char *target, const char *tag, const char *data) __z88dk_callee
 {
+    ctcp_reply_cd = CTCP_REPLY_SECONDS;
     net_send_string(S_NOTICE);
     net_send_string(target);
     net_send_string(" :\x01");
@@ -239,10 +266,90 @@ static void send_ctcp_reply(const char *target, const char *tag, const char *dat
 // HANDLERS (Void signature - access context via globals)
 // =============================================================================
 
+// A shortened IRC destination can identify a different user.
+static const char *window_name(const char *name) __z88dk_fastcall
+{
+    if (st_strlen(name) < sizeof(channels[0].name)) return name;
+    return pkt_empty;
+}
+
+static const char S_NAME_TOO_LONG[] = "Name >21 chars";
+
+static void rename_pm_target(char *target, const char *new_nick) __z88dk_callee
+{
+    if (st_stricmp(target, pkt_usr) == 0)
+        st_copy_n(target, new_nick, sizeof(channels[0].name));
+}
+
+// Return the renamed slot after merging a collision; keep focus or a visible query.
+static int8_t rename_query(const char *nick, uint16_t idx) __z88dk_callee ST_NAKED
+{
+    (void)nick; (void)idx;
+    __asm
+    EXTERN _l_channel_flags_ptr, _channel_name_ptr, _st_copy_n_reg
+    pop bc
+    pop hl                  ; nick
+    pop de                  ; E = original slot
+    push bc
+    push hl                 ; keep nick until the final copy
+    push de
+    call _find_query_slot   ; raw queries exclude Server and real channels
+    pop bc                  ; C = survivor, B = duplicate below
+    ld a,l
+    cp c
+    jr z,nq_name            ; case-only rename
+    inc a
+    jr z,nq_name
+    ld b,l
+    ld a,(_current_channel_idx)
+    cp c
+    jr z,nq_merge
+    push bc
+    call _pane_show
+    pop bc
+    dec l
+    jr nz,nq_merge
+    ld a,b
+    ld b,c
+    ld c,a
+nq_merge:
+    ld l,b
+    call _l_channel_flags_ptr
+    ld a,(hl)
+    and CH_FLAG_UNREAD | CH_FLAG_MENTION
+    push af
+    ld l,c
+    call _l_channel_flags_ptr
+    pop af
+    or (hl)
+    ld (hl),a
+    push bc
+    ld l,b
+    call _remove_channel    ; closes only the nonfocused duplicate; refills its pane
+    pop bc
+    ld a,c
+    cp b
+    jr c,nq_name
+    dec c                   ; slots above the removed query moved down
+nq_name:
+    ld l,c
+    ld h,0
+    call _channel_name_ptr
+    ex de,hl
+    pop hl
+    push bc
+    ld a,22
+    call _st_copy_n_reg
+    pop hl                  ; L = surviving slot; IX/IY and caller SP unchanged
+    ret
+    __endasm;
+}
+
 static void h_nick(void)
 {
     char *new_nick = (*pkt_txt) ? pkt_txt : pkt_par;
     if (*new_nick == ':') new_nick++;
+    if (!*pkt_usr || !*new_nick) return;
 
     if (st_stricmp(pkt_usr, irc_nick) == 0) {
         st_copy_n(irc_nick, new_nick, sizeof(irc_nick));
@@ -252,26 +359,30 @@ static void h_nick(void)
         return;
     }
 
-    uint8_t i;
-    ChannelInfo *ch;
-    for (i = 1, ch = &channels[1]; i < MAX_CHANNELS; i++, ch++) {
-        if ((ch->flags & (CH_FLAG_ACTIVE | CH_FLAG_QUERY)) == (CH_FLAG_ACTIVE | CH_FLAG_QUERY)) {
-            if (st_stricmp(ch->name, pkt_usr) == 0) {
-                st_copy_n(ch->name, new_nick, sizeof(channels[0].name));
-                
-                if (current_channel_idx == i) {
-                    main_print_time_prefix();
-                    set_attr_sys();
-                    main_puts2("*** ", pkt_usr);
-                    main_puts(" is now known as ");
-                    main_print(new_nick);
-                } else {
-                    mark_channel_activity(i);  // audit L10
-                }
-                draw_status_bar();
-            }
-        }
+    const char *query_nick = window_name(new_nick);
+    rename_pm_target(last_pm_nick, query_nick);
+    rename_pm_target(notif_pm_nick, query_nick);
+    // find_query maps service/server nicks to slot 0, even without that query.
+    int8_t idx = find_query_slot(pkt_usr);
+    if (idx < 0) return;
+    if (!*query_nick) {
+        if ((uint8_t)idx == current_channel_idx) switch_to_channel(0);
+        remove_channel((uint8_t)idx);
+        ui_err(S_NAME_TOO_LONG);
+        return;
     }
+    idx = rename_query(query_nick, (uint8_t)idx);
+    switcher_invalidate();
+
+    if (mark_channel_activity((uint8_t)idx)) {
+        if (pane_split) pane_req |= 1;
+        main_print_time_prefix();
+        set_attr_sys();
+        main_puts2("*** ", pkt_usr);
+        main_puts(" is now known as ");
+        main_print(new_nick);
+    }
+    draw_status_bar();
 }
 
 static void h_cap(void)
@@ -287,8 +398,15 @@ static void h_cap(void)
 static void h_ping(void)
 {
     const char *token = pkt_txt;
-    if (!*token) token = irc_param(0);
+    if (!*token) token = pkt_par;
     irc_send_pong(token);
+}
+
+// All client-managed JOINs keep their names until a server reply or disconnect.
+static void send_channel_join(char *csv) __z88dk_fastcall
+{
+    reserve_join_channels(csv);
+    irc_send_cmd1(S_JOIN_CMD, csv);
 }
 
 static void session_autojoin_replay(void)
@@ -296,14 +414,14 @@ static void session_autojoin_replay(void)
     char c = autojoin_channels[0];
     if (autojoin && (c == '#' || c == '&')) {
         notify2("Autojoining ", autojoin_channels, ATTR_MSG_JOIN);
-        irc_send_cmd1(S_JOIN_CMD, autojoin_channels);
-        autojoin_defer_flags &= AUTOJOIN_IDENT_SENT;
+        send_channel_join(autojoin_channels);
+        autojoin_defer_flags = (autojoin_defer_flags & AUTOJOIN_IDENT_SENT) | AUTOJOIN_DONE;
     }
 }
 
 static void session_autojoin_try(void)
 {
-    if (!(autojoin_defer_flags & AUTOJOIN_MOTD_DONE)) return;
+    if ((autojoin_defer_flags & (AUTOJOIN_MOTD_DONE | AUTOJOIN_DONE)) != AUTOJOIN_MOTD_DONE) return;
     if (autojoin_defer_flags & AUTOJOIN_IDENT_WAIT) return;
     session_autojoin_replay();
 }
@@ -321,9 +439,8 @@ static void session_autoidentify_done(void)
 
 static void h_mode(void)
 {
-    const char *target = irc_param(0);
+    const char *target = pkt_par;
     const char *mode_text = pkt_txt;
-    if (!*target) target = pkt_par;
 
     if (!*target) return;
 
@@ -339,7 +456,16 @@ static void h_mode(void)
             st_copy_n(user_mode, modes, sizeof(user_mode));
             /* +r: the server marks this nick identified (Unreal, InspIRCd,
                ircu, Hybrid, IRC-Hispano). */
-            if (*modes == '+' && strchr(modes, 'r')) auth_identified();
+            {
+                uint8_t adding = 0, identified = 0;
+                while (*modes) {
+                    if (*modes == '+') adding = 1;
+                    else if (*modes == '-') adding = 0;
+                    else if (*modes == 'r') identified = adding;
+                    modes++;
+                }
+                if (identified) auth_identified();
+            }
             draw_status_bar();
         }
         return;
@@ -355,7 +481,7 @@ static void h_mode(void)
             st_copy_n(channels[idx].mode, modes, sizeof(channels[0].mode));
             mode_text = modes;
         }
-        if ((uint8_t)idx != current_channel_idx) return;
+        if (!pane_show((uint8_t)idx)) return;
 
         if (!*mode_text) mode_text = "(unknown)";
 
@@ -372,8 +498,7 @@ static void h_mode(void)
             nb(mode_text);
             nb(" on ");
             nb(target);
-            NB_END();
-            notify(temp_input, ATTR_MSG_SYS);
+            notify_nb(ATTR_MSG_SYS);
         }
         return;
     }
@@ -408,14 +533,135 @@ is_ctcp_action_tail_key:
     __endasm;
 }
 
-static uint8_t auth_service_sender(void)
+static uint8_t auth_service_sender(void) ST_NAKED
 {
-    char *at = strchr(nickserv_nick, '@');
-    uint8_t ok;
-    if (at) *at = 0;
-    ok = st_stricmp(pkt_usr, nickserv_nick[0] ? (const char *)nickserv_nick : S_NICKSERV) == 0;
-    if (at) *at = '@';
-    return ok;
+    __asm
+    EXTERN _S_GLOBAL, _S_NICKSERV, _S_CHANSERV, _nickserv_nick
+    EXTERN _pkt_usr, _pkt_txt, _theme_attrs, _current_attr
+    EXTERN _print_topic_line, _srvlog_route, _main_print, irc_tolower
+    ld hl, _S_NICKSERV
+    call sn_cmp_usr
+    ret z
+    ld hl, _S_CHANSERV
+    call sn_cmp_usr
+    ret z
+    ld hl, _nickserv_nick
+    ld a, (hl)
+    or a
+    jr z, sn_cmp_miss
+sn_cmp_usr:
+    ld de, (_pkt_usr)
+sn_cmp_loop:
+    ld a, (hl)
+    cp '@'
+    jr nz, sn_cmp_char
+    xor a
+sn_cmp_char:
+    call irc_tolower
+    ld b, a
+    ld a, (de)
+    call irc_tolower
+    sub b
+    jr nz, sn_cmp_miss
+    or b
+    jp z, sn_done
+    inc hl
+    inc de
+    jr sn_cmp_loop
+sn_cmp_miss:
+    ld l, 0
+    ret
+    __endasm;
+}
+
+static uint8_t service_notice(void) ST_NAKED
+{
+    __asm
+    ld hl, _S_CHANSERV
+    call sn_cmp_usr
+    jr z, sn_chanserv
+    ld hl, _S_GLOBAL
+    call sn_cmp_usr
+    jr z, sn_net
+    ld hl, _S_NICKSERV
+    call sn_cmp_usr
+    jr z, sn_net
+    ld hl, sn_memoserv
+    call sn_cmp_usr
+    jr z, sn_net
+    ld hl, sn_infoserv
+    call sn_cmp_usr
+    ret nz
+sn_net:
+    ld hl, (_pkt_txt)
+    ld a, (hl)
+    or a
+    jr z, sn_done
+    cp '*'
+    jr z, sn_done
+    cp 'L'
+    jr nz, sn_bang
+    inc hl
+    ld a, (hl)
+    cp 'a'
+    jr z, sn_done
+sn_bang:
+    ld c, '!'
+    call sn_chr
+    jr nz, sn_topic_attr
+    ld c, '@'
+    call sn_chr
+    jr z, sn_done
+sn_topic_attr:
+    ld a, (_theme_attrs + 13)       ; ATTR_MSG_TOPIC
+    jr sn_print
+sn_chanserv:
+    ld hl, (_pkt_txt)
+    ld a, (hl)
+    cp '['
+    jr nz, sn_srv_attr
+    ld c, ']'
+    call sn_chr
+    jr nz, sn_srv_attr
+    inc hl
+    ld a, (hl)
+    cp ' '
+    jr nz, sn_srv_attr
+    inc hl
+    call _print_topic_line
+    jr sn_done
+sn_srv_attr:
+    ld a, (_theme_attrs + 9)        ; ATTR_MSG_SERVER
+sn_print:
+    push af
+    call _srvlog_route
+    pop af
+    dec l
+    jr nz, sn_done
+    ld (_current_attr), a
+    ld hl, (_pkt_txt)
+    call _main_print
+sn_done:
+    ld l, 1
+    ret
+sn_chr:
+    ld hl, (_pkt_txt)
+sn_chr_loop:
+    ld a, (hl)
+    cp c
+    ret z
+    inc hl
+    or a
+    jr nz, sn_chr_loop
+    inc a
+    ret
+sn_memoserv:
+    DEFM "MemoServ"
+    DEFB 0
+sn_infoserv:
+    DEFM "InfoServ"
+    DEFB 0
+    __endasm;
 }
 
 static void auth_confirm(void)
@@ -435,14 +681,69 @@ static void auth_identified(void)
     session_autoidentify_done();
 }
 
+extern uint8_t chat_row_fast(void);
+
+// Keep the parser's display policy for commands other than chat messages.
+static void sanitize_irc_text(void) ST_NAKED
+{
+    __asm
+    EXTERN _utf8_to_ascii
+    ld hl, (_pkt_txt)
+    ld a, (hl)
+    or a
+    ret z
+    ld de, (_pkt_cmd)
+    ld a, (_overlay_mode)
+    or a
+    jr z, sit_not_35x
+    ld a, (de)
+    or 32
+    cp 'p'
+    ret nz
+    inc de
+    ld a, (de)
+    or 32
+    cp 'r'
+    ret nz
+    jr sit_run
+sit_not_35x:
+    ld a, (de)
+    cp '3'
+    jr nz, sit_run
+    inc de
+    ld a, (de)
+    cp '5'
+    jr nz, sit_run
+    inc de
+    ld a, (de)
+    cp '3'
+    ret z                   ; 353 RPL_NAMREPLY: names stay byte-exact
+sit_run:
+    jp _utf8_to_ascii
+    __endasm;
+}
+
 static void h_privmsg_notice(void)
 {
     char *target = pkt_par;
+    uint8_t is_action = 0, mentioned = 0, sanitize_late = 0;
+    if (*pkt_txt) {
+        char c = *pkt_txt;
+        // Formatting alone can erase the body: preserve the pre-badge return.
+        if (c == 2 || c == 3 || c == 15 || c == 22 || c == 31)
+            utf8_to_ascii(pkt_txt);
+        else
+            sanitize_late = 1;
+    }
     if (!*target) return;
     if (!*pkt_txt) {
-        const char *body = irc_param(1);
+        // Body without ':' (last middle parameter): same cleanup as a trailing
+        // one, before the badge, since formatting alone can erase it.
+        char *body = (char *)irc_param(1);
         if (!*body) return;
-        pkt_txt = (char *)body;
+        utf8_to_ascii(body);
+        if (!*body) return;
+        pkt_txt = body;
     }
     if ((target[0] == '@' || target[0] == '+' || target[0] == '%' || target[0] == '~') &&
         IS_CHAN_PREFIX(target[1])) {
@@ -452,6 +753,9 @@ static void h_privmsg_notice(void)
 
     uint8_t is_notice = (pkt_cmd[0] == 'N');
     uint8_t is_server = is_notice && strchr(pkt_usr, '.') != NULL;
+
+    if (!is_server && is_ignored(pkt_usr)) return;
+    if (sanitize_late) utf8_to_ascii(pkt_txt);
 
     // Durante búsqueda activa, NOTICE del servidor puede ser rate limit.
     // Filtrar drenaje (state=1) para evitar basura de búsqueda cancelada anterior.
@@ -473,88 +777,60 @@ static void h_privmsg_notice(void)
         if (c == 'I' || c == 'L' || c == 'C' || c == '*') return;
     }
 
-    if (is_ignored(pkt_usr) && !is_server) return;
+    // Filtrar NOTICE de servicios de red y ChanServ (topics incluidos)
+    if (is_notice && !is_server && service_notice()) return;
 
-    // Filtrar NOTICE de servicios de red
-    if (is_notice && !is_server) {
-        char c = pkt_usr[0] | 0x20;  // lowercase first char
-        if (c == 'g' || c == 'n' || c == 'm' || c == 'i') {
-            if (st_stricmp(pkt_usr, S_GLOBAL) == 0 ||
-                st_stricmp(pkt_usr, S_NICKSERV) == 0 ||
-                st_stricmp(pkt_usr, "MemoServ") == 0 ||
-                st_stricmp(pkt_usr, "InfoServ") == 0) {
-                // Filter verbose auth messages
-                if (!pkt_txt[0]) return;
-                if (pkt_txt[0] == '*') return;
-                if (pkt_txt[0] == 'L' && pkt_txt[1] == 'a') return;
-                if (strchr(pkt_txt, '!') && strchr(pkt_txt, '@')) return;
-
-                current_attr = ATTR_MSG_TOPIC;
-                main_print(pkt_txt);
-                return;
-            }
-        }
-    }
-
-    // Detectar NOTICE de ChanServ con topic
-    if (is_notice && st_stricmp(pkt_usr, S_CHANSERV) == 0) {
-        if (pkt_txt[0] == '[') {
-            char *close_bracket = strchr(pkt_txt, ']');
-            if (close_bracket && close_bracket[1] == ' ') {
-                print_topic_line(close_bracket + 2);
-                return;
-            }
-        }
-        current_attr = ATTR_MSG_SERVER;
-        main_print(pkt_txt);
-        return;
+    if (pkt_txt[0] == 1 && pkt_txt[1] == 'A' && is_ctcp_action_tail(pkt_txt + 1)) {
+        char *end;
+        pkt_txt += 8;
+        end = strchr(pkt_txt, 1);
+        if (end) *end = 0;
+        is_action = 1;
     }
 
     if (IS_CHAN_PREFIX(target[0])) {
         int8_t idx = find_channel(target);
         if (idx < 0) return;
-        mark_channel_activity((uint8_t)idx);
+        uint8_t shown = mark_channel_activity((uint8_t)idx);
         if (!is_server && count_sync_enabled) count_sync_idle_frames = 0;
 
-        // Mención en canal NO activo: marcar flag y salir
-        if (!overlay_mode && (uint8_t)idx != current_channel_idx && irc_nick[0] && st_stristr(pkt_txt, irc_nick)) {
-            channels[(uint8_t)idx].flags |= CH_FLAG_MENTION;
-            status_bar_dirty = 1;
-            mention_beep();
-            notify3(pkt_usr, " mentioned you in ", target, ATTR_MSG_NICK);
-        }
+        mentioned = !is_notice && pkt_txt[0] != 1 && irc_nick[0] && st_stristr(pkt_txt, irc_nick);
+        if (mentioned) inbox_capture(target);
 
-        if ((uint8_t)idx != current_channel_idx) return;
+        if (!shown) {
+            // Mención en canal NO activo: marcar flag y salir
+            if (!overlay_mode && mentioned) {
+                channels[(uint8_t)idx].flags |= CH_FLAG_MENTION;
+                status_bar_dirty = 1;
+                mention_beep();
+                notify3(pkt_usr, " mentioned you in ", target, ATTR_MSG_NICK);
+            }
+            return;
+        }
     } else if (!is_server && count_sync_enabled) {
         count_sync_idle_frames = 0;
+    }
+
+    if (is_action) {
+        if (!IS_CHAN_PREFIX(target[0])) goto private_message;
+        set_attr_chan();
+action_line:
+        main_print_time_prefix();
+        main_puts2(S_ASTERISK, pkt_usr);
+        main_putc(' ');
+        goto message_body;
     }
 
     // --- CTCP HANDLING ---
     if (pkt_txt[0] == 1) {
         char *ctcp_cmd = pkt_txt + 1;
 
+        // RFC 1459 4.4.2: never reply automatically to a NOTICE. CTCP
+        // replies and other NOTICE-borne CTCP are dropped unrendered, as
+        // are requests during the cooldown after a reply.
+        if (is_notice || ctcp_reply_cd) return;
+
         switch (ctcp_cmd[0]) {
-            case 'A': // ACTION - "ACTION "
-                if (is_ctcp_action_tail(ctcp_cmd)) {
-                    char *act = ctcp_cmd + 7;
-                    char *end = strchr(act, 1);
-                    if (end) *end = 0;
-
-                    if (IS_CHAN_PREFIX(target[0])) {
-                        set_attr_chan();
-                    } else {
-                        int8_t query_idx = add_query(pkt_usr);
-                        if (query_idx >= 0) mark_channel_activity((uint8_t)query_idx);
-                        set_attr_priv();
-                    }
-                    main_print_time_prefix();
-                    main_puts2(S_ASTERISK, pkt_usr);
-                    main_putc(' ');
-                    deferred_wrap_start(act);
-                    return;
-                }
-                break;
-
             case 'V': // VERSION
                 if (*(uint16_t *)(ctcp_cmd + 1) == 0x5245) { send_ctcp_reply(pkt_usr, "VERSION", S_APPSHORT); return; }
                 break;
@@ -572,7 +848,16 @@ static void h_privmsg_notice(void)
                 break;
 
             case 'T': // TIME
-                if (*(uint16_t *)(ctcp_cmd + 1) == 0x4D49) { send_ctcp_reply(pkt_usr, "TIME", "(no rtc)"); return; }
+                if (*(uint16_t *)(ctcp_cmd + 1) == 0x4D49) {
+                    const char *now = "(no rtc)";
+                    // SNTP sync, or RTC mode (cleared when the RTC seed fails).
+                    if (clock_synced || sntp_tz == TZ_RTC) {
+                        *format_hhmm(fmt_buf) = 0;
+                        now = fmt_buf;
+                    }
+                    send_ctcp_reply(pkt_usr, "TIME", now);
+                    return;
+                }
                 break;
 
         }
@@ -582,9 +867,8 @@ static void h_privmsg_notice(void)
     // Service messages (NickServ, NiCK, ChanServ, etc.): always main area
     // Prevents long service text from being truncated in ikkle notifications
     if (!IS_CHAN_PREFIX(target[0]) && !is_server) {
-        if (st_stricmp(pkt_usr, S_NICKSERV) == 0 ||
-            st_stricmp(pkt_usr, S_CHANSERV) == 0 ||
-            auth_service_sender()) {
+        if (auth_service_sender()) {
+            if (!srvlog_route()) return;
             current_attr = ATTR_MSG_NICK;
             main_puts2(pkt_usr, S_COLON_SP);
             current_attr = ATTR_MSG_TOPIC;
@@ -594,21 +878,25 @@ static void h_privmsg_notice(void)
     }
 
     // --- STANDARD MESSAGE RENDERING ---
+    // NOTICE: "*** text" from a server, "-nick- text" from a user (private,
+    // or to the active channel); same timestamp, colour and deferred wrap.
     if (pkt_cmd[0] == 'N') {
+        if (is_server && !IS_CHAN_PREFIX(target[0]) && !srvlog_route()) return;
+        main_print_time_prefix();
+        set_attr_sys();  // ATTR_MSG_SYS == ATTR_MSG_SERVER
         if (is_server) {
-            main_print_time_prefix();
-            current_attr = ATTR_MSG_SERVER;
             main_puts("*** ");
-            deferred_wrap_start(pkt_txt);
         } else {
-            current_attr = ATTR_MSG_SERVER;
-            main_print(pkt_txt);
+            main_putc('-');
+            main_puts2(pkt_usr, "- ");
         }
+        deferred_wrap_start(pkt_txt);
         return;
     }
 
     if (IS_CHAN_PREFIX(target[0])) {
         set_attr_chan();
+        if (!mentioned && chat_row_fast()) return;
         main_print_time_prefix();
 
         set_nick_color(pkt_usr);
@@ -616,19 +904,31 @@ static void h_privmsg_notice(void)
         // FUSIÓN SEGURA - formato: NICK> mensaje
         main_puts2(pkt_usr, S_PROMPT);
 
-        // Mention: BRIGHT highlight + beep
+        // Alto inverts only nickname pixels; other themes retain BRIGHT.
         set_attr_chan();
-        if (!overlay_mode && irc_nick[0] && st_stristr(pkt_txt, irc_nick)) {
-            current_attr |= 0x40;
+message_body:
+        if (!overlay_mode && mentioned) {
             mention_beep();
+            if (current_theme == THEME_ALTO) {
+                deferred_wrap_start(pkt_txt);
+                deferred_wrap_active |= 0x80;
+                return;
+            }
+            current_attr |= 0x40;
         }
         deferred_wrap_start(pkt_txt);
     } else {
+private_message:
+        // Only PRIVMSG owns /reply. NOTICE ACTION still renders inline.
+        if (!is_notice)
+            st_copy_n(last_pm_nick, window_name(pkt_usr), sizeof(channels[0].name));
         int8_t query_idx = add_query(pkt_usr);
-        if (query_idx >= 0) mark_channel_activity((uint8_t)query_idx);
-
-        if (query_idx >= 0 && (uint8_t)query_idx == current_channel_idx) {
+        if ((query_idx >= 0 && mark_channel_activity((uint8_t)query_idx)) || is_notice) {
             // PM in active query: display normally
+            if (is_action) {
+                set_attr_priv();
+                goto action_line;
+            }
             main_print_time_prefix();
             set_nick_color(pkt_usr);
             main_puts2(pkt_usr, S_PROMPT);
@@ -637,13 +937,13 @@ static void h_privmsg_notice(void)
         } else {
             // PM not in active window
             mention_beep();
-            st_copy_n(last_pm_nick, pkt_usr, IRC_NICK_SIZE);
-            notif_is_pm = 1;
             if (notif_enabled) {
+                if (overlay_mode != OVERLAY_TRANSITION)
+                    memcpy(notif_pm_nick, last_pm_nick, sizeof(channels[0].name));
                 // Ikkle: compact notification in footer
                 nb_init(pkt_usr); nb(S_COLON_SP); nb(pkt_txt);
-                nb(" [ENTER]"); NB_END();
-                notify(temp_input, ATTR_MSG_PRIV);
+                if (notif_pm_nick[0]) nb(" [ENTER]");
+                notify_nb(ATTR_MSG_PRIV);
             } else {
                 // Classic: full rendering in main area (v1.3.6)
                 main_print_time_prefix();
@@ -656,7 +956,7 @@ static void h_privmsg_notice(void)
         }
         
         // Auto-reply if away with custom message (global cooldown)
-        if (irc_is_away && away_message[0] && !away_reply_cd) {
+        if (!is_action && irc_is_away && away_message[0] && !away_reply_cd) {
             // Use NOTICE to avoid loops/flood with other clients/bots
             net_send_string(S_NOTICE);
             net_send_string(pkt_usr);
@@ -667,37 +967,55 @@ static void h_privmsg_notice(void)
     }
 }
 
+static uint8_t channel_name_ok(const char *name) __z88dk_fastcall
+{
+    if (*window_name(name)) return 1;
+    ui_err(S_NAME_TOO_LONG);
+    return 0;
+}
+
 static void h_join(void)
 {
     // Channel is first param; fallback to pkt_txt only if pkt_par is empty
     // (some servers send ":nick JOIN :#chan" where chan goes to trailing)
     // IRCv3 extended-join: ":nick JOIN #chan account :realname" — pkt_txt is realname
-    const char *p0 = irc_param(0);
+    const char *p0 = pkt_par;
     char *chan = (char *)(IS_CHAN_PREFIX(p0[0]) ? p0 : pkt_txt);
     if (*chan == ':') chan++;
     if (!*chan) return;  // audit W09: reject malformed JOIN
 
     if (st_stricmp(pkt_usr, irc_nick) == 0) {
-        wrap_indent = 0;
-        notify2("Now talking in ", chan, ATTR_MSG_JOIN);
-
-        int8_t idx = find_channel(chan);
+        autojoin_defer_flags |= JOIN_SESSION_KNOWN;
+        if (!channel_name_ok(chan)) {
+            irc_send_cmd1(S_PART_CMD, chan);
+            return;
+        }
+        int8_t idx = settle_join(chan);
         if (idx < 0) idx = add_channel(chan);
         
-        if (idx < 0) { ui_err(S_MAXWIN); return; }
+        if (idx < 0) {
+            irc_send_cmd1(S_PART_CMD, chan);
+            ui_err(S_MAXWIN);
+            return;
+        }
+        wrap_indent = 0;
+        notify2("Now talking in ", chan, ATTR_MSG_JOIN);
         
         if ((uint8_t)idx != current_channel_idx) switch_to_channel((uint8_t)idx);
 
         // GUARD: re-copy name to slot — workaround for observed corruption
         // when joining channels rapidly while NAMES flood is in progress
         st_copy_n(channels[idx].name, chan, sizeof(channels[0].name));
+        switcher_invalidate();
         
         channels[idx].user_count = 0;
         channels[idx].flags |= CH_FLAG_NAMING;
-        counting_new_users = 1;
-        st_copy_n(names_target_channel, chan, sizeof(names_target_channel));
-        names_pending = 1;
-        names_timeout_frames = 0;
+        if (!show_names_list) {
+            counting_new_users = 1;
+            st_copy_n(names_target_channel, chan, sizeof(names_target_channel));
+            names_pending = 1;
+            names_timeout_frames = 0;
+        }
         draw_status_bar();
     } else {
         int8_t idx = find_channel(chan);
@@ -706,11 +1024,11 @@ static void h_join(void)
 
             if (!overlay_mode && is_tracked_friend(pkt_usr)) {
                 mention_beep();
-                nb_init("Friend: "); nb(pkt_usr); nb(S_IN_SP); nb(chan); NB_END();
-                notify(temp_input, ATTR_MSG_NICK);
+                nb_init("Friend: "); nb(pkt_usr); nb(S_IN_SP); nb(chan);
+                notify_nb(ATTR_MSG_NICK);
             }
 
-            if ((uint8_t)idx == current_channel_idx) {
+            if (pane_show((uint8_t)idx)) {
                 if (show_traffic) {
                     main_print_time_prefix();
                     set_attr_join();
@@ -743,23 +1061,24 @@ static void print_departure(const char *verb) __z88dk_fastcall {
 
 static void h_part(void)
 {
-    const char *p0 = irc_param(0);
-    char *chan = (*p0) ? (char *)p0 : pkt_par;  // audit L05: const-safe
+    char *chan = pkt_par;
+    // "PART :#chan": the channel is the trailing parameter, with no reason.
+    if (!*chan) { chan = pkt_txt; pkt_txt = pkt_empty; }
     if (*chan == ':') chan++;
 
-    int8_t idx = find_channel(chan);
-    if (idx >= 0) {
-        if (st_stricmp(pkt_usr, irc_nick) == 0) {
-            notif_cancel_current();
-            notify2(S_YOU_LEFT, chan, ATTR_MSG_JOIN);
-            remove_channel((uint8_t)idx);
-        } else {
-            channel_dec_users(idx);
-
-            if ((uint8_t)idx == current_channel_idx) {
-                if (show_traffic) print_departure(" left");
-                draw_status_bar();
-            }
+    if (!st_stricmp(pkt_usr, irc_nick)) {
+        int8_t idx = settle_join(chan);
+        if (idx < 0) return;
+        notif_cancel_current();
+        notify2(S_YOU_LEFT, chan, ATTR_MSG_JOIN);
+        remove_channel((uint8_t)idx);
+    } else {
+        int8_t idx = find_channel(chan);
+        if (idx < 0) return;
+        channel_dec_users(idx);
+        if (pane_show((uint8_t)idx)) {
+            if (show_traffic) print_departure(" left");
+            draw_status_bar();
         }
     }
 }
@@ -813,25 +1132,26 @@ static void h_quit(void)
 static void h_kick(void)
 {
     // tokenize_params() ya ha separado los params en irc_params[] y ha eliminado espacios en pkt_par.
-    const char *channel = irc_param(0);
+    const char *channel = pkt_par;
     const char *target  = irc_param(1);
 
     if (!*channel || !*target) return;
 
-    int8_t idx = find_channel(channel);
-
+    int8_t idx;
     if (st_stricmp(target, irc_nick) == 0) {
+        idx = settle_join(channel);
         nb_init("Kicked from "); nb(channel);
         nb(" by "); nb(pkt_usr);
-        if (*pkt_txt) { nb(S_COLON_SP); nb(pkt_txt); } NB_END();
-        notify(temp_input, ATTR_ERROR);
+        if (*pkt_txt) { nb(S_COLON_SP); nb(pkt_txt); }
+        notify_nb(ATTR_ERROR);
         // remove_channel() YA llama a draw_status_bar()
         // NOTE-L4: idx > 0 (not >= 0) is correct: channel 0 is Server, can't be kicked from it
         if (idx > 0) remove_channel((uint8_t)idx);
     } else {
+        idx = find_channel(channel);
         if (idx >= 0) {
             channel_dec_users(idx);
-            if ((uint8_t)idx == current_channel_idx) {
+            if (pane_show((uint8_t)idx)) {
                 nb_init(S_ASTERISK);
                 nb(target);
                 nb(" kicked by ");
@@ -841,8 +1161,7 @@ static void h_kick(void)
                     nb(pkt_txt);
                     nb(")");
                 }
-                NB_END();
-                notify(temp_input, ATTR_MSG_SYS);
+                notify_nb(ATTR_MSG_SYS);
                 draw_status_bar();
             }
         }
@@ -855,8 +1174,8 @@ static void h_kill(void)
 {
     if (st_stricmp(pkt_par, irc_nick) == 0) {
         nb_init("Killed by "); nb(pkt_usr);
-        if (*pkt_txt) { nb(S_COLON_SP); nb(pkt_txt); } NB_END();
-        notify(temp_input, ATTR_ERROR);
+        if (*pkt_txt) { nb(S_COLON_SP); nb(pkt_txt); }
+        notify_nb(ATTR_ERROR);
         handle_connection_drop();
     } else {
         main_print_time_prefix();
@@ -872,6 +1191,7 @@ static void h_kill(void)
 
 static void h_error(void)
 {
+    split_end();
     set_attr_err();
     main_puts("*** Server: ");
     main_print(*pkt_txt ? (const char *)pkt_txt : S_DISCONN);
@@ -919,6 +1239,7 @@ static void h_numeric_451(void)
         return;
     }
 
+    split_end();
     ui_err("*** Session expired");
     handle_connection_drop();
     set_attr_sys(); main_print("Use /server to reconnect");
@@ -954,14 +1275,13 @@ static void h_numeric_324(void)
     int8_t idx = find_channel(chan);
     if (idx < 0) return;
     st_copy_n(channels[idx].mode, modes, sizeof(channels[0].mode));
-    if ((uint8_t)idx != current_channel_idx) return;
+    if (!pane_show((uint8_t)idx)) return;
     draw_status_bar();
     nb_init(S_MODE_SP_SCR);
     nb(chan);
     nb(" ");
     nb(modes);
-    NB_END();
-    notify(temp_input, ATTR_MSG_SYS);
+    notify_nb(ATTR_MSG_SYS);
 }
 
 static void print_topic_line(char *text) __z88dk_fastcall
@@ -1002,6 +1322,128 @@ paginc_limit:
 paginc_limit_msg:
     DEFM "Result limit"
     DEFB 0
+    __endasm;
+}
+
+// Keep the delimiter nulled only across lookup/copy; restore the IRC line exactly.
+static void names_scan_friends(void) ST_NAKED
+{
+    __asm
+    ld a,(_overlay_mode)
+    or a
+    ret nz
+    ld a,(_friend_count)
+    or a
+    ret z
+    ld a,(_names_friend_pos)
+    cp 47
+    jr c,nsf_start
+    xor a
+    ld (_names_friend_pos),a
+nsf_start:
+    ld hl,(_pkt_txt)
+nsf_token:
+    ld a,(hl)
+    or a
+    ret z
+nsf_prefix:
+    cp '@'
+    jr z,nsf_prefix_next
+    cp '+'
+    jr z,nsf_prefix_next
+    cp '~'
+    jr z,nsf_prefix_next
+    cp '%'
+    jr z,nsf_prefix_next
+    cp '&'
+    jr nz,nsf_begin
+nsf_prefix_next:
+    inc hl
+    ld a,(hl)
+    jr nsf_prefix
+nsf_begin:
+    ld e,l
+    ld d,h
+nsf_end:
+    ld a,(hl)
+    or a
+    jr z,nsf_lookup
+    cp ' '
+    jr z,nsf_lookup
+    inc hl
+    jr nsf_end
+nsf_lookup:
+    push hl
+    push de
+    ld a,(de)
+    ld l,a
+    call _friend_initial_match
+    ld a,l
+    pop de
+    pop hl
+    or a
+    jr z,nsf_spaces
+    push hl
+    or a
+    sbc hl,de
+    pop hl
+    jr z,nsf_spaces
+    push hl
+    ld a,(hl)
+    push af
+    ld (hl),0
+    push de
+    ex de,hl
+    call _is_tracked_friend
+    ld a,l
+    pop de
+    or a
+    jr z,nsf_restore
+    ld a,(_names_friend_pos)
+    or a
+    jr z,nsf_dest
+    cp 44
+    jr nc,nsf_restore
+nsf_dest:
+    ld c,a
+    ld b,0
+    ld hl,_names_friend_buf
+    add hl,bc
+    ld b,c
+    or a
+    jr z,nsf_copy
+    ld (hl),','
+    inc hl
+    ld (hl),' '
+    inc hl
+    inc b
+    inc b
+nsf_copy:
+    ld a,b
+    cp 46
+    jr nc,nsf_done
+    ld a,(de)
+    or a
+    jr z,nsf_done
+    ld (hl),a
+    inc hl
+    inc de
+    inc b
+    jr nsf_copy
+nsf_done:
+    ld (hl),0
+    ld a,b
+    ld (_names_friend_pos),a
+nsf_restore:
+    pop af
+    pop hl
+    ld (hl),a
+nsf_spaces:
+    ld a,(hl)
+    cp ' '
+    jp nz,nsf_token
+    inc hl
+    jr nsf_spaces
     __endasm;
 }
 
@@ -1053,36 +1495,7 @@ static void h_numeric_353(void)
         }
     }
 
-    // Accumulate friends found in NAMES for batch notification on 366.
-    // Overlay output is suppressed, so skip this CPU-heavy cosmetic pass there.
-    // Skip entirely when no friends configured (avoids per-nick parse cost).
-    if (!overlay_mode && friend_count) {
-        char *p = pkt_txt;
-        if (names_friend_pos >= sizeof(names_friend_buf)) names_friend_pos = 0;
-        while (*p) {
-            char *ns;
-            while (*p == '@' || *p == '+' || *p == '~' || *p == '%' || *p == '&') p++;
-            ns = p;
-            while (*p && *p != ' ') p++;
-            if (friend_initial_match(*ns) && p > ns) {
-                char sv = *p; *p = 0;
-                if (is_tracked_friend(ns)) {
-                    if (!names_friend_pos ||
-                        names_friend_pos < sizeof(names_friend_buf) - 3) {
-                        if (names_friend_pos > 0) {
-                            names_friend_buf[names_friend_pos++] = ',';
-                            names_friend_buf[names_friend_pos++] = ' ';
-                        }
-                        while (*ns && names_friend_pos < sizeof(names_friend_buf) - 1)
-                            names_friend_buf[names_friend_pos++] = *ns++;
-                        names_friend_buf[names_friend_pos] = 0;
-                    }
-                }
-                *p = sv;
-            }
-            while (*p == ' ') p++;
-        }
-    }
+    names_scan_friends();
 }
 
 
@@ -1117,10 +1530,7 @@ static void h_numeric_366(void)
         names_print_summary(search_data_lost);
     }
 
-    if (names_was_manual) {
-        flush_all_rx_buffers();
-    }
-    
+    // 366 ends this list; queued session lines still need their normal handlers.
     show_names_list = 0;
     names_was_manual = 0;  // Reset flag
 
@@ -1141,8 +1551,9 @@ static void h_numeric_366(void)
 
 static void h_numeric_321(void)
 {
-    if (search_flush_state == 1) return;  // Todavía drenando
-    search_header_rcvd = 1;              
+    if (search_mode != SEARCH_CHAN) return;
+    search_header_rcvd = 1;
+    pagination_timeout = 0;
     // 321 es solo el header, no hacemos nada visible
     // (ya mostramos "Searching..." al inicio)
 }
@@ -1226,9 +1637,7 @@ static void h_numeric_322_352(void)
         return;
     }
 
-    if (search_mode == SEARCH_NONE) return;
-    if (search_flush_state == 1) return;
-
+    if (search_mode != (pkt_cmd[1] == '2' ? SEARCH_CHAN : SEARCH_USER)) return;
     search_header_rcvd = 2;
     pagination_timeout = 0;
 
@@ -1304,20 +1713,24 @@ static void h_numeric_322_352(void)
 }
 
 
-static void h_numeric_1(void)
+// 001: the session is registered under the nick the server confirms, which
+// may be shorter than the one sent (hybrid and UnrealIRCd truncate it).
+static void session_registered(const char *nick) __z88dk_fastcall
 {
-    if (connection_state >= STATE_IRC_READY) return;
-
-    const char *confirmed_nick = irc_param(0);
-    if (confirmed_nick && *confirmed_nick) {
-        st_copy_n(irc_nick, confirmed_nick, sizeof(irc_nick));
-    }
+    if (nick && *nick) st_copy_n(irc_nick, nick, sizeof(irc_nick));
     connection_state = STATE_IRC_READY;
-    cursor_visible = 1;
     if (autojoin && nickserv_pass[0]) {
         autojoin_defer_flags |= AUTOJOIN_IDENT_WAIT;
         autojoin_ident_grace = 0;
     }
+}
+
+static void h_numeric_1(void)
+{
+    if (connection_state >= STATE_IRC_READY) return;
+
+    session_registered(pkt_par);
+    cursor_visible = 1;
     draw_status_bar();
     notify2("Connected to ", irc_server, ATTR_MSG_SYS);
 }
@@ -1325,7 +1738,7 @@ static void h_numeric_1(void)
 static void h_logged_in(void)
 {
     /* RPL_LOGGEDIN: Solanum (Libera) reports identification this way. */
-    if (st_stricmp(irc_param(0), irc_nick) == 0) auth_identified();
+    if (st_stricmp(pkt_par, irc_nick) == 0) auth_identified();
 }
 
 // End of MOTD / no MOTD: delayed autojoin, then friend ISON.
@@ -1368,7 +1781,7 @@ static void h_numeric_5(void)
     const char *net = NULL;
     irc_params_ensure();
     for (pi = 1; pi < irc_param_count; pi++) {
-        const char *p = irc_param(pi);
+        const char *p = irc_params[pi];
         if (is_network_param(p)) {
             net = p + 8;
             break;
@@ -1393,14 +1806,14 @@ static void h_join_error(void)
 
     set_attr_err();
     main_puts("Cannot join ");
-    main_print(*bad_chan ? bad_chan : (const char *)S_CHANNEL_WORD);
+    main_puts(*bad_chan ? bad_chan : (const char *)S_CHANNEL_WORD);
     main_puts(S_COLON_SP);
     main_print(*pkt_txt ? (const char *)pkt_txt : "Access denied");
 
     // SEGURIDAD: Si la ventana existe (estado zombie), forzar su cierre inmediato.
     // Esto corrige el bug visual de la barra de estado.
     if (*bad_chan) {
-        int8_t idx = find_channel(bad_chan);
+        int8_t idx = settle_join(bad_chan);
         if (idx > 0) {
             remove_channel((uint8_t)idx);
         }
@@ -1512,7 +1925,8 @@ static void h_default_cmd(void)
     // (incluye fase de drenaje donde search_mode es SEARCH_NONE) y durante la
     // ventana de silencio post-cancel (residuos de lista cancelada).
     if (pagination_active || post_cancel_quiet) return;
-    
+    if (!srvlog_route()) return;
+
     set_attr_sys();
     main_print_time_prefix();
     main_puts2(">< ", pkt_cmd);
@@ -1553,8 +1967,18 @@ typedef struct {
     void (*fn)(void);
 } CmdEntry;
 
+// NAMES owns presentation, while session handlers still update live state.
+static void dispatch_session_handler(void (*fn)(void)) __z88dk_fastcall
+{
+    uint8_t quiet = show_names_list && !overlay_mode;
+    if (quiet) overlay_mode = OVERLAY_TRANSITION;
+    fn();
+    if (quiet) overlay_mode = OVERLAY_NONE;
+}
+
 // Exact case-insensitive text-command dispatch. Each record is a
-// high-bit-terminated command followed by its handler pointer.
+// high-bit-terminated command followed by its handler pointer. Bit 5 of the
+// final record byte marks chat handlers, which sanitize after the ignore gate.
 static void dispatch_text_cmd(void) ST_NAKED
 {
     __asm
@@ -1568,7 +1992,7 @@ dtc_match:
     ld a,(de)
     inc de
     ld c,a
-    and 0x7f
+    and 0x5f
     ld b,a
     ld a,(hl)
     and 0xdf
@@ -1595,36 +2019,30 @@ dtc_end:
     ld a,(hl)
     or a
     jr nz,dtc_skip_handler
-    ld a,(_show_names_list)
-    or a
-    jr z,dtc_call
-    ld hl,(_pkt_cmd)
-    ld a,(hl)
-    cp 'P'
-    ret nz
-    inc hl
-    ld a,(hl)
-    cp 'I'                  ; PING
-    jr z,dtc_call
-    cp 'O'                  ; PONG
-    ret nz
 dtc_call:
     ld a,(de)
     inc de
     ld l,a
     ld a,(de)
     ld h,a
-    jp (hl)
+    bit 5,c
+    jr nz,dtc_dispatch
+    push hl
+    call _sanitize_irc_text
+    pop hl
+dtc_dispatch:
+    jp _dispatch_session_handler
 dtc_unknown:
     ld a,(_show_names_list)
     or a
     ret nz
+    call _sanitize_irc_text
     jp _h_default_cmd
 
 dtc_records:
-    DEFB 'P','R','I','V','M','S','G'+128
+    DEFB 'P','R','I','V','M','S','g'+128
     DEFW _h_privmsg_notice
-    DEFB 'N','O','T','I','C','E'+128
+    DEFB 'N','O','T','I','C','e'+128
     DEFW _h_privmsg_notice
     DEFB 'P','I','N','G'+128
     DEFW _h_ping
@@ -1652,7 +2070,14 @@ dtc_records:
     __endasm;
 }
 
-static const CmdEntry CMD_TABLE[] = {
+// Some servers also return these numerics for a message to an active channel.
+static void h_join_restriction(void)
+{
+    (void)settle_join(irc_param(1));
+    h_numeric_default();
+}
+
+const CmdEntry CMD_TABLE[] = {
     // Comandos Numéricos (0x0001 - 0x03E7)
     { 353, h_numeric_353 },
     { 366, h_numeric_366 },
@@ -1684,7 +2109,13 @@ static const CmdEntry CMD_TABLE[] = {
     { 471, h_join_error },
     { 473, h_join_error },
     { 474, h_join_error },
-    { 477, h_join_error },
+    { 475, h_join_restriction },
+    { 476, h_join_restriction },
+    { 477, h_join_restriction },
+    { 489, h_join_restriction },
+    { 437, h_join_restriction },
+    { 470, h_join_restriction },
+    { 479, h_join_restriction },
     { 0,   NULL }
 };
 
@@ -1692,10 +2123,63 @@ static const CmdEntry CMD_TABLE[] = {
 // MAIN PARSING FUNCTIONS
 // =============================================================================
 
+// Numeric lookup keeps NAMES presentation outside the quiet session wrapper.
+static void dispatch_numeric_cmd(uint16_t id) __z88dk_fastcall ST_NAKED
+{
+    (void)id;
+    __asm
+    ld b,h
+    ld c,l
+    ld hl,_CMD_TABLE
+dnc_scan:
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    inc hl
+    ld a,d
+    or e
+    jr z,dnc_unknown
+    ld a,e
+    cp c
+    jr nz,dnc_next
+    ld a,d
+    cp b
+    jr z,dnc_found
+dnc_next:
+    inc hl
+    inc hl
+    jr dnc_scan
+dnc_found:
+    ld e,(hl)
+    inc hl
+    ld d,(hl)
+    ex de,hl
+    ld a,b
+    dec a                           ; only 0x01xx numerics
+    jr nz,dnc_session
+    ld a,c
+    cp 97                           ; 353 RPL_NAMREPLY & 255
+    jr z,dnc_names
+    cp 110                          ; 366 RPL_ENDOFNAMES & 255
+    jr z,dnc_names
+dnc_session:
+    jp _dispatch_session_handler
+dnc_names:
+    jp (hl)
+dnc_unknown:
+    ld a,(_show_names_list)
+    or a
+    ret nz
+    jp _h_numeric_default
+    __endasm;
+}
+
 void parse_irc_message(char *line) __z88dk_fastcall
 {
     char *cmd_start, *params, *rest, *p;
     const char *c;
+
+    pane_restore();   // ungated output goes to the focused pane
 
     // Populate Globals directly (always initialize to safe values)
     pkt_usr = irc_server;
@@ -1762,21 +2246,13 @@ void parse_irc_message(char *line) __z88dk_fastcall
 
     c = pkt_cmd;
 
-    // Sanitize only text that can reach display/BPE paths. NAMES payloads are
-    // protocol ASCII and hot during JOIN bursts. c[2] is only read after the
-    // short-circuit proves the command starts with "35".
-    if (*pkt_txt && !overlay_mode &&
-        (c[0] != '3' || c[1] != '5' ||
-         (c[2] != '3' && c[2] != '6'))) {
-        utf8_to_ascii(pkt_txt);
-    }
-
     // --- UNIFIED DISPATCHER ---
     {
         uint16_t cmd_id;
         uint8_t c0 = c[0];
         uint8_t c1 = c[1];
         if ((uint8_t)(c0 - '0') <= 9) {
+            sanitize_irc_text();
             if (!is_irc_numeric_cmd(c)) return;
             cmd_id = str_to_u16(pkt_cmd);
         } else if ((uint8_t)((c0 | 0x20) - 'a') <= 25 &&
@@ -1786,28 +2262,13 @@ void parse_irc_message(char *line) __z88dk_fastcall
             dispatch_text_cmd();
             return;
         } else {
+            sanitize_irc_text();
             return;
         }
         
         last_cmd_id = cmd_id;  // OPT L7: guardar para handlers
 
-        // Manual /names owns the main area. Keep the normal pagination/cancel
-        // path, but do not let interleaved channel traffic render into it.
-        if (show_names_list &&
-            cmd_id != 353 && cmd_id != 366) {
-            return;
-        }
-
-        {
-            const CmdEntry *n = CMD_TABLE;
-            while (n->id) {
-                if (n->id == cmd_id) { n->fn(); return; }
-                n++;
-            }
-        }
-
-        // Only validated three-digit numerics reach this path.
-        h_numeric_default();
+        dispatch_numeric_cmd(cmd_id);
     }
 }
 
@@ -1820,18 +2281,34 @@ void process_irc_data(void)
     uint16_t backlog;
     uint8_t refill_limit;
     uint8_t refills_left;
+    uint8_t closed_detected = 0;
+#ifdef SPECTALK_NEXT
+    uint8_t wrap_budget;
 
+    /* A pending wrap owns rx_line even after disconnect or in a modal UI. */
+    if (!deferred_wrap_active) {
+#endif
     if (clock_poll_rx()) return;
 
     if (connection_state < STATE_TCP_CONNECTED) return;
+#ifdef SPECTALK_NEXT
+    }
+#endif
 
     // Drain UART first, then measure real backlog
     net_pump_rx();
 
     backlog = (uint16_t)(rb_head - rb_tail) & RING_BUFFER_MASK;
+#ifdef SPECTALK_SPECTRANEXT
+    closed_detected = net_take_closed();
+#endif
 
     // Early-out when nothing to process
-    if (backlog == 0 && rx_pos == 0) return;
+    if (backlog == 0 && rx_pos == 0 && !closed_detected
+#ifdef SPECTALK_NEXT
+        && !deferred_wrap_active
+#endif
+    ) return;
 
     // Scale parse budget to real backlog
     if (backlog > 1024)      { max_lines = 32; }
@@ -1842,13 +2319,27 @@ void process_irc_data(void)
 
     // Raw peek only; read_key() still owns debounce/consumption.
     refill_limit = 4;
+#ifdef SPECTALK_NEXT
+    wrap_budget = backlog > 512 ? 4 : 0;
+#endif
     if (in_inkey()) { max_lines = 4; refill_limit = 1; }
+#ifdef SPECTALK_NEXT
+    if (refill_limit == 1) wrap_budget = 0;
+#endif
     refills_left = refill_limit;
 
-    // FIX P0-2: Variable para detectar CLOSED sin actuar dentro del bucle
-    uint8_t closed_detected = 0;
-
     while (1) {
+#ifdef SPECTALK_NEXT
+        if (deferred_wrap_active) {
+            if (overlay_mode) break;
+            deferred_wrap_step();
+            net_pump_rx();
+            ++lines_this_call;
+            if (!wrap_budget || !--wrap_budget || lines_this_call >= max_lines || in_inkey()) break;
+            if (deferred_wrap_active) continue;
+        }
+        if (connection_state < STATE_TCP_CONNECTED) break;
+#endif
         if (!try_read_line_nodrain()) {
             if (!rx_pos || !refills_left || deferred_wrap_active) break;
 
@@ -1861,8 +2352,6 @@ void process_irc_data(void)
         }
 
         refills_left = refill_limit;
-
-        if (pagination_active) pagination_timeout = 0;
 
         // FIX: Skip all message processing if disconnect is in progress
         // This prevents ERROR/CLOSED from server triggering reentrant handlers
@@ -1883,6 +2372,10 @@ void process_irc_data(void)
             server_silence_frames = 0;
             // FIX ChatGPT audit: NO borrar keepalive_ping_sent aquí
             // Solo debe borrarse al recibir PONG (se hace en handler de PONG)
+#ifdef SPECTALK_RTC_DIAG
+            /* Before parsing: firmware may overwrite the previous packet context. */
+            overlay_exec(4, 6);
+#endif
             parse_irc_message(rx_line);
         }
 
@@ -1890,7 +2383,11 @@ void process_irc_data(void)
         // handlers/rendering consume a burst. Do not move this into frame_wait().
         net_pump_rx();
 
+        // The replacement can receive the very next line in this same batch.
+        if (pane_req & 2) idle_poll();
+#ifndef SPECTALK_NEXT
         if (deferred_wrap_active) break;
+#endif
 
         lines_this_call++;
 
@@ -1908,11 +2405,19 @@ void process_irc_data(void)
         }
 
         if (lines_this_call >= max_lines) break;  // FIX P0-2: break en vez de return
+#ifdef SPECTALK_NEXT
+        /* Keep the low-backlog/key-held cadence; batch only under pressure. */
+        if (deferred_wrap_active && !wrap_budget) break;
+#endif
     }
 
+#ifdef SPECTALK_SPECTRANEXT
+    if (net_take_closed()) closed_detected = 1;
+#endif
     // FIX P0-2: Actuar DESPUÉS de salir del bucle de consumo
     if (closed_detected) {
         closed_reported = 1;
+        split_end();
         ui_err("Connection closed by server");
         net_disconnect();
         draw_status_bar();

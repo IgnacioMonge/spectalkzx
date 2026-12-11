@@ -4,20 +4,16 @@
 #include <stdint.h>
 
 /* Target-neutral IRC stream and lifecycle surface. */
-#ifdef SPECTALK_SPECTRANEXT
+void net_send_string(const char *text) __z88dk_fastcall;
+#ifndef SPECTALK_NEXT
 
 void net_send_byte(uint8_t value) __z88dk_fastcall;
-void net_send_string(const char *text) __z88dk_fastcall;
 void net_send_crlf(void);
 void net_send_line(const char *text) __z88dk_fastcall;
-void net_pump_rx(void);
-void net_frame_wait(void);
-
 #else
 
-/* Classic resolves the stream names directly to the UART implementation. */
+/* Native Next services RX in the UART writer itself. */
 #define net_send_byte   ay_uart_send
-#define net_send_string uart_send_string
 #define net_send_crlf   uart_send_crlf
 #define net_send_line   uart_send_line
 
@@ -39,8 +35,11 @@ void net_frame_wait(void);
 
 #ifdef SPECTALK_SPECTRANEXT
 
+void net_pump_rx(void);
+uint8_t net_take_closed(void); /* Once, after queued input has been consumed. */
+void net_frame_wait(void);
 uint8_t net_init(void);
-void net_prepare(uint8_t secure) __z88dk_fastcall;
+#define net_prepare(secure) ((void)(secure))
 uint8_t net_connect(const char *host, const char *port,
                     uint8_t secure) __z88dk_callee;
 #define net_start_stream() NET_STREAM_OK

@@ -16,14 +16,11 @@ DEFAULT_BLOCK_SIZE = 2048
 
 
 def parse_sizes(text: str) -> list[int]:
-    sizes = [0] * 8
-    found = False
-    for match in re.finditer(r"SPCTLK([1-8])\.OVL:\s+(\d+)\s+bytes", text):
-        idx = int(match.group(1)) - 1
-        sizes[idx] = int(match.group(2))
-        found = True
-    if not found:
-        raise ValueError("no SPCTLK*.OVL size lines found")
+    found = {int(m[1]): int(m[2]) for m in
+             re.finditer(r"SPCTLK(\d+)\.OVL:\s+(\d+)\s+bytes", text)}
+    if not found or not 1 <= max(found) <= 14:
+        raise ValueError("invalid or missing overlay sizes")
+    sizes = [found.get(i, 0) for i in range(1, max(found) + 1)]
     missing = [str(i + 1) for i, size in enumerate(sizes) if size == 0]
     if missing:
         raise ValueError("missing overlay sizes: " + ", ".join(missing))
@@ -77,6 +74,35 @@ def build_atlas(
     return bytes(header) + prefix.ljust(prefix_size, b"\0") + b"".join(chunks)
 
 
+def validate_entry_tables(
+    packed: bytes,
+    sizes: list[int],
+    block_size: int,
+    slot_base: int,
+    ovl9_base: int | None = None,
+) -> None:
+    """Verify every overlay entry pointer resolves inside its loaded payload."""
+    for idx, size in enumerate(sizes):
+        start = idx * block_size
+        chunk = packed[start : start + size]
+        if len(chunk) < 2:
+            raise ValueError(f"SPCTLK{idx + 1}: payload too short ({len(chunk)} B)")
+        count = struct.unpack_from("<H", chunk, 0)[0]
+        header_end = 2 + 2 * count
+        if count < 1 or count > 255 or header_end > size:
+            raise ValueError(
+                f"SPCTLK{idx + 1}: invalid entry table count {count} in {size} B"
+            )
+        base = ovl9_base if (idx == 8 and ovl9_base is not None) else slot_base
+        for entry_id in range(count):
+            ptr = struct.unpack_from("<H", chunk, 2 + 2 * entry_id)[0]
+            if not (base + header_end <= ptr < base + size):
+                raise ValueError(
+                    f"SPCTLK{idx + 1} entry {entry_id} pointer 0x{ptr:04X} outside "
+                    f"[0x{base + header_end:04X}, 0x{base + size:04X})"
+                )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Pack fixed overlay blocks into a build-only variable atlas."
@@ -95,6 +121,8 @@ def main() -> int:
     parser.add_argument("--header-len", type=int, default=DEFAULT_HEADER_LEN)
     parser.add_argument("--prefix", help="binary payload placed after the header")
     parser.add_argument("--prefix-size", type=int, default=0)
+    parser.add_argument("--slot-base", type=lambda s: int(s, 0), help="runtime overlay base address")
+    parser.add_argument("--ovl9-base", type=lambda s: int(s, 0), help="startup SPCTLK9 base address")
     parser.add_argument("--no-write", action="store_true", help="measure only")
     args = parser.parse_args()
 
@@ -109,6 +137,8 @@ def main() -> int:
 
     packed_path = Path(args.packed)
     packed = packed_path.read_bytes()
+    if args.slot_base is not None:
+        validate_entry_tables(packed, sizes, args.block_size, args.slot_base, args.ovl9_base)
     prefix = Path(args.prefix).read_bytes() if args.prefix else b""
     atlas = build_atlas(
         packed, sizes, args.block_size, args.header_len, prefix, args.prefix_size

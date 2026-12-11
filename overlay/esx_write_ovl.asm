@@ -2,7 +2,6 @@
 
 SECTION code_user
 
-PUBLIC _esx_replace_write
 EXTERN _esx_fopen
 EXTERN _esx_fcreate
 EXTERN _esx_fwrite
@@ -12,6 +11,8 @@ EXTERN _esx_frename
 EXTERN _esx_handle
 EXTERN _esx_count
 EXTERN _esx_result
+
+INCLUDE "overlay/storage_stream_ovl.asm"
 
 ; Tail jump preserves the direct firmware call's stack depth.
 storage_rename_to_target:
@@ -39,9 +40,7 @@ storage_set_ext:
 ; uint8_t esx_replace_write(const char *path) __z88dk_fastcall
 ; Stage path.NEW, preserve the previous path as path.BAK, then install. This
 ; narrows the failure window but does not claim FAT power-loss atomicity.
-_esx_replace_write:
-    push iy
-    push ix
+storage_replace_start:
     ld (storage_target), hl
     ld hl, -32
     add hl, sp
@@ -81,16 +80,8 @@ storage_path_copied:
     jp storage_write_false
 
 storage_write_open:
-    ld hl, (_esx_count)
-    ld a, h
-    or l
-    jr z, storage_write_checked
-    call _esx_fwrite
-    ld hl, (_esx_result)
-    ld de, (_esx_count)
-    or a
-    sbc hl, de
-storage_write_checked:
+    call storage_generate
+    dec l
     push af
     call _esx_fclose
     ld e, l
@@ -169,10 +160,25 @@ storage_write_ret:
     add hl, sp
     ld sp, hl
     ex de, hl
-    pop ix
-    pop iy
     ret
 
 storage_target: defs 2
 storage_tail:   defs 2
 storage_path:   defs 2
+
+PUBLIC _storage_write_chunk
+_storage_write_chunk:
+    ld hl, (_esx_count)
+    ld a, h
+    or l
+    jr z, storage_chunk_ok
+    call _esx_fwrite
+    ld hl, (_esx_result)
+    ld de, (_esx_count)
+    or a
+    sbc hl, de
+    ld l, 0
+    ret nz
+storage_chunk_ok:
+    ld l, 1
+    ret

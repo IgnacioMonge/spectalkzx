@@ -1,5 +1,6 @@
 ;; overlay_entry6.asm -- Raw UDP NTP fallback for old ESP AT firmwares.
-;; Entry 0: raw UDP NTP fallback. Entry 1: channel switcher render.
+;; Entry 0: clock acquisition (raw UDP NTP; Spectranext ROM SNTP).
+;; Entry 1: channel switcher render. Entry 2: /notice. Entry 3: /away.
 
 SECTION code_user
 
@@ -116,8 +117,9 @@ _sntp_udp_ovl:
     cp TZ_RTC
     jp z, udp_done
 IFDEF SPECTALK_NEXT
+EXTERN _next_uart_gap
     xor a
-    ld (_rx_overflow), a
+    ld (_next_uart_gap), a
 ENDIF
 
     ld hl, cmd_cipdomain
@@ -188,10 +190,35 @@ udp_store_ts:
     inc hl
     djnz udp_store_ts
 
+IFDEF SPECTALK_NEXT
+    ; E = bytes remaining after the four seconds bytes of the transmit timestamp.
+    ld b, e
+    call read_budget_reset
+udp_read_tail:
+    push bc
+    call read_byte_budget
+    pop bc
+    jp nc, udp_fail_ipd
+    djnz udp_read_tail
+
+    ; Closing TX can discover a destructive RX error: validate before touching time.
+    ld hl, cmd_cipclose
+    call udp_send_string
+    jp c, udp_tx_fatal
+    ld bc, UDP_UART_TX_STATUS
+    call _next_uart_status
+    bit 6, a
+    jp nz, udp_tx_fatal
+    call convert_ntp_time
+    jr c, udp_fail_dns       ; already closed; do not emit another close on bad time
+    call commit_ntp_time
+    jr udp_fail_dns
+ELSE
     call convert_ntp_time
     jp c, udp_fail_time
     call commit_ntp_time
     jr udp_close
+ENDIF
 
 udp_fail_open:
 udp_fail_ipd:
@@ -222,25 +249,23 @@ udp_tx_fatal:
     jp _reset_rx_state
 
 wait_domain:
-    call read_budget_reset
-wait_domain_loop:
-    call wait_plus_budget
-    ret c
     ld hl, tail_domain
-    call match_tail
-    ret c
-    jr nz, wait_domain_loop
-    ret
+    jr wait_response
 
 wait_ipd:
-    call read_budget_reset
-wait_ipd_loop:
-    call wait_plus_budget
-    ret c
     ld hl, tail_ipd
-    call match_tail
+wait_response:
+    call read_budget_reset  ; preserves HL
+wait_response_loop:
+    push hl
+    call wait_plus_budget
+    pop hl
     ret c
-    jr nz, wait_ipd_loop
+    push hl
+    call match_tail
+    pop hl
+    ret c
+    jr nz, wait_response_loop
     ret
 
 wait_plus_budget:
@@ -328,6 +353,48 @@ wait_char_loop:
 
 skip_ipd_len:
     call read_budget_reset
+IFDEF SPECTALK_NEXT
+    ld e, 0
+udp_ipd_decimal:
+    call read_byte_budget
+    ccf
+    ret c
+    cp ':'
+    jr z, udp_ipd_length
+    cp ','
+    jr z, udp_ipd_length
+    sub '0'
+    cp 10
+    jr nc, udp_ipd_invalid
+    ld d, a
+    ld a, e
+    cp 26                      ; bound the announced length to one byte
+    jr nc, udp_ipd_invalid
+    add a, a
+    ld e, a
+    add a, a
+    add a, a
+    add a, e
+    add a, d
+    ret c
+    ld e, a
+    jr udp_ipd_decimal
+udp_ipd_length:
+    ld d, a
+    ld a, e
+    sub 48                     ; minimum NTP packet size
+    ret c
+    add a, 4
+    ld e, a                    ; retain tail length while receiving the timestamp
+    ld a, d
+    cp ':'
+    ret z
+    ; CIPDINFO can append IPv4 endpoint metadata before the colon.
+    jr skip_ipd_len_loop
+udp_ipd_invalid:
+    scf
+    ret
+ENDIF
 skip_ipd_len_loop:
     call read_byte_budget
     ccf
@@ -391,7 +458,7 @@ IFDEF SPECTALK_NEXT
 udp_uart_read:
     call uartRead
     push af
-    ld a, (_rx_overflow)
+    ld a, (_next_uart_gap)
     or a
     jr nz, udp_uart_read_bad
     pop af
@@ -405,7 +472,15 @@ DEFC udp_uart_read = uartRead
 ENDIF
 
 convert_ntp_time:
-    ld de, ntp_secs + 3
+    ld hl, ntp_secs
+    ld a, (hl)
+    inc hl
+    or (hl)
+    inc hl
+    or (hl)
+    inc hl
+    or (hl)
+    jp z, conv_fail
     ld hl, epoch_2018 + 3
     call cmp4
     jp m, conv_fail
@@ -421,9 +496,8 @@ conv_year_loop:
     jr nz, conv_year_cmp
     ld hl, year_leap + 3
 conv_year_cmp:
-    ld de, ntp_secs + 3
     call cmp4
-    jp m, conv_months
+    jr c, conv_months
     call sub4
     inc c
     jr conv_year_loop
@@ -441,9 +515,8 @@ conv_month_loop:
     inc hl
     push hl
     ex de, hl
-    ld de, ntp_secs + 3
     call cmp4
-    jp m, conv_days_pop
+    jr c, conv_days_pop
     call sub4
     pop hl
     jr conv_month_loop
@@ -451,20 +524,18 @@ conv_days_pop:
     pop hl
 
 conv_days:
-    ld de, ntp_secs + 3
     ld hl, day_sec + 3
     call cmp4
-    jp m, conv_hours
+    jr c, conv_hours
     call sub4
     jr conv_days
 
 conv_hours:
     ld c, 0
 conv_hour_loop:
-    ld de, ntp_secs + 3
     ld hl, hour_sec + 3
     call cmp4
-    jp m, conv_hour_done
+    jr c, conv_hour_done
     call sub4
     inc c
     jr conv_hour_loop
@@ -476,10 +547,9 @@ conv_hour_done:
 
     ld c, 0
 conv_min_loop:
-    ld de, ntp_secs + 3
     ld hl, min_sec + 3
     call cmp4
-    jp m, conv_min_done
+    jr c, conv_min_done
     call sub4
     inc c
     jr conv_min_loop
@@ -538,6 +608,7 @@ commit_ntp_time:
     jp _draw_status_bar
 
 cmp4:
+    ld de, ntp_secs + 3
     push de
     push hl
     ld b, 4

@@ -31,8 +31,9 @@ def cadence(video, machine, hz60):
 def main():
     folder = Path(sys.argv[1])
     symbols, baseline = load(folder)
+    baseline[symbols['_sntp_tz']] = 0  # Software-clock cases; periodic RTC has its own probe.
     # Only the register bus is simulated; execute the linked lookup and table.
-    jump(baseline, symbols['next_clock_read'], 0x4300)
+    jump(baseline, symbols['nextreg_read'], 0x4300)
     read_register = 'push hl\nld l,a\nld h,$50\nld a,(hl)\npop hl\nret'
 
     def registers(memory, video, machine, hz60):

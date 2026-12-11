@@ -79,13 +79,7 @@
 	EXTERN _channel_name_ptr
 %0call%1_channel_name_ptr
 
-;; OPT-COPT-41: fixed irc_param(0..2) call sites
-%0ld%1l,0x00
-%0call%1_irc_param
-=
-	EXTERN _irc_param_0
-%0call%1_irc_param_0
-
+;; OPT-COPT-41: fixed irc_param(1..2) call sites
 %0ld%1l,0x01
 %0call%1_irc_param
 =
@@ -150,13 +144,6 @@
 	EXTERN _ld_hl_ix6
 %0call%1_ld_hl_ix6
 
-;; OPT-COPT-13: IX load HL from (ix-4/-3) — second local (6 -> 3 bytes)
-%0ld%1l,(ix-4)
-%0ld%1h,(ix-3)
-=
-	EXTERN _ld_hl_ixm4
-%0call%1_ld_hl_ixm4
-
 ;; OPT-COPT-14: IX store HL to (ix+4/+5) (6 -> 3 bytes)
 %0ld%1(ix+4),l
 %0ld%1(ix+5),h
@@ -170,34 +157,6 @@
 =
 	EXTERN _st_hl_ixm2
 %0call%1_st_hl_ixm2
-
-;; OPT-COPT-36: IX load DE from (ix-2/-1) (6 -> 3 bytes, 10 sites)
-%0ld%1e,(ix-2)
-%0ld%1d,(ix-1)
-=
-	EXTERN _ld_de_ixm2
-%0call%1_ld_de_ixm2
-
-;; OPT-COPT-37: IX load HL from (ix-5/-4) (6 -> 3 bytes, 6 sites)
-%0ld%1l,(ix-5)
-%0ld%1h,(ix-4)
-=
-	EXTERN _ld_hl_ixm5
-%0call%1_ld_hl_ixm5
-
-;; OPT-COPT-38: IX load HL from (ix-7/-6) (6 -> 3 bytes, 7 sites)
-%0ld%1l,(ix-7)
-%0ld%1h,(ix-6)
-=
-	EXTERN _ld_hl_ixm7
-%0call%1_ld_hl_ixm7
-
-;; OPT-COPT-39: IX load HL from (ix-3/-2) (6 -> 3 bytes, 7 sites)
-%0ld%1l,(ix-3)
-%0ld%1h,(ix-2)
-=
-	EXTERN _ld_hl_ixm3
-%0call%1_ld_hl_ixm3
 
 ;; OPT-COPT-26: check_status(LVL_IRC) fusion (5 -> 3 bytes, 13 sites)
 %0ld%1l,0x02
@@ -255,15 +214,6 @@
 %0ld%1hl,%2
 	EXTERN _priv_puts
 %0call%1_priv_puts
-
-;; OPT-COPT-19: set_attr_nick + main_puts
-%0call%1_set_attr_nick
-%0ld%1hl,%2
-%0call%1_main_puts
-=
-%0ld%1hl,%2
-	EXTERN _nick_puts
-%0call%1_nick_puts
 
 ;; OPT-COPT-20: set_attr_join + main_puts
 %0call%1_set_attr_join
@@ -330,54 +280,133 @@
 	EXTERN _puts_colon_sp
 %0call%1_puts_colon_sp
 
-;; OPT-COPT-30: Classic net alias + common payload -> fused net helper (6->3)
-%0ld%1hl,_S_SP_COLON
-%0call%1_uart_send_string
-=
-	EXTERN _net_sp_colon
-%0call%1_net_sp_colon
-
-;; OPT-COPT-30N: Spectranext net seam + common payload -> fused net helper (6->3)
+;; OPT-COPT-30: IRC stream + common payload -> fused net helper (6->3)
 %0ld%1hl,_S_SP_COLON
 %0call%1_net_send_string
 =
 	EXTERN _net_sp_colon
 %0call%1_net_sp_colon
 
-;; OPT-COPT-31: Classic net alias + PRIVMSG payload -> fused net helper (6->3)
-%0ld%1hl,_S_PRIVMSG
-%0call%1_uart_send_string
-=
-	EXTERN _net_privmsg
-%0call%1_net_privmsg
-
-;; OPT-COPT-31N: Spectranext net seam + PRIVMSG payload -> fused net helper (6->3)
+;; OPT-COPT-31: IRC stream + PRIVMSG payload -> fused net helper (6->3)
 %0ld%1hl,_S_PRIVMSG
 %0call%1_net_send_string
 =
 	EXTERN _net_privmsg
 %0call%1_net_privmsg
 
-;; OPT-COPT-32: st_copy_n cdecl cleanup fusion (call + pop×2 + inc sp → call wrapper)
-;; 24 sites × 4 bytes saved - wrapper cost
-%0call%1_st_copy_n
-%0pop%1af
-%0pop%1af
-%0inc%1sp
-=
-	EXTERN _st_copy_n_cleanup
-%0call%1_st_copy_n_cleanup
+;; OPT-COPT-33/34 removed: st_stricmp and st_stristr are __z88dk_callee, so SDCC
+;; emits no caller cleanup after them. Two pops there could only release
+;; SP-relative locals, and deleting them would unbalance the stack.
 
-;; OPT-COPT-33: legacy st_stricmp cdecl cleanup (call + pop×2 -> callee call)
-%0call%1_st_stricmp
-%0pop%1af
-%0pop%1af
+;; A direct tail jump cannot reach a following jump without an intervening label.
+%0jp%1_%2
+%0jp%1_%3
 =
-%0call%1_st_stricmp
+%0jp%1_%2
 
-;; OPT-COPT-34: legacy st_stristr cdecl cleanup (call + pop×2 -> callee call)
-%0call%1_st_stristr
-%0pop%1af
-%0pop%1af
+%0jp%1_%2
+%0jp%1l_%3
 =
-%0call%1_st_stristr
+%0jp%1_%2
+
+;; OPT-COPT-46: Boolean materialization (7 -> 5 bytes), preserving all flags.
+;; Keep both labels: callers can enter the false arm or the join directly.
+;; SDCC emits both operand spacings; canonicalize only the exact XOR A,A.
+%0xor%1a, a
+=
+%0xor%1a,a
+
+%0jr%1NZ,l_%2
+%0ld%1a,0x01
+%0jr%1l_%3
+l_%2:
+%0xor%1a,a
+l_%3:
+=
+%0ld%1a,0x01
+%0jr%1Z,l_%3
+l_%2:
+%0xor%1a,a
+l_%3:
+
+%0jr%1Z,l_%2
+%0ld%1a,0x01
+%0jr%1l_%3
+l_%2:
+%0xor%1a,a
+l_%3:
+=
+%0ld%1a,0x01
+%0jr%1NZ,l_%3
+l_%2:
+%0xor%1a,a
+l_%3:
+
+;; Cost of OPT-COPT-47..54: +27 T per executed site (+10 T for 49), CALL+RET.
+;; The 2026-11-22 Classic and native Next listings show no site inside a per-byte or per-character
+;; loop; worst cases are the main loop (up to 16 sites, 432 T per pass) and
+;; process_irc_data (4 sites per line). Recheck before adding sites.
+;; OPT-COPT-47: compare _rx_last_len against DE (6 -> 3 bytes, 10+ sites)
+%0ld%1hl, (_rx_last_len)
+%0xor%1a,a
+%0sbc%1hl,de
+=
+	EXTERN _cmp_rx_last_len_de
+%0call%1_cmp_rx_last_len_de
+
+;; OPT-COPT-48: load *_pkt_txt and test zero (5 -> 3 bytes, 14 sites)
+%0ld%1hl, (_pkt_txt)
+%0ld%1a, (hl)
+%0or%1a, a
+=
+	EXTERN _tst_pkt_txt
+%0call%1_tst_pkt_txt
+
+;; OPT-COPT-49: deferred_wrap_start(pkt_txt) (6 -> 3 bytes, 6 sites)
+%0ld%1hl, (_pkt_txt)
+%0call%1_deferred_wrap_start
+=
+	EXTERN _dws_pkt_txt
+%0call%1_dws_pkt_txt
+
+;; OPT-COPT-50: load (ix-1) and test zero (4 -> 3 bytes, 20 sites)
+%0ld%1a,(ix-1)
+%0or%1a, a
+=
+	EXTERN _tst_ixm1
+%0call%1_tst_ixm1
+
+;; OPT-COPT-51: load (ix-2) and test zero (4 -> 3 bytes, 12 sites)
+%0ld%1a,(ix-2)
+%0or%1a, a
+=
+	EXTERN _tst_ixm2
+%0call%1_tst_ixm2
+
+;; OPT-COPT-52: load _pagination_active and test zero (4 -> 3 bytes, 14 sites)
+%0ld%1a,(_pagination_active)
+%0or%1a, a
+=
+	EXTERN _tst_pag_act
+%0call%1_tst_pag_act
+
+;; OPT-COPT-53: load _overlay_mode and test zero (4 -> 3 bytes, 13 sites)
+%0ld%1a,(_overlay_mode)
+%0or%1a, a
+=
+	EXTERN _tst_ovl_mode
+%0call%1_tst_ovl_mode
+
+;; OPT-COPT-54: config_dirty = 1 (5 -> 3 bytes, 6 res + 12 ovl sites)
+%0ld%1hl,_config_dirty
+%0ld%1(hl),0x01
+=
+	EXTERN _set_config_dirty
+%0call%1_set_config_dirty
+
+;; Remove only the unlabelled fall-through JR after a direct unconditional JP.
+;; Fixed target prefixes exclude every conditional JP/JR spelling.
+%0jp%1_%2
+%0jr%1l_%3
+=
+%0jp%1_%2

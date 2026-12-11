@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from bpe_build import SOURCE_FONT_OFFSET, SOURCE_FONT_SIZE, SPANISH_GLYPHS_PACKED, EXPECTED_DAT_SIZE
 
 
 def section(text, start, end):
@@ -36,20 +37,32 @@ def main():
     screen = source('40_text_numeric_screen.asm')
     core = source('10_core_helpers.asm')
     polls_uart = 'render_poll_rx:' in screen and not args.spectranext
-    font = blob('src/SPECTALK.DAT')[:298]
+    dat = blob('src/SPECTALK.DAT')
+    compact_font = '_font_data_end:' in render
+    if compact_font:
+        start = SOURCE_FONT_OFFSET if len(dat) == EXPECTED_DAT_SIZE else 0
+        font = dat[start:start + SOURCE_FONT_SIZE] + SPANISH_GLYPHS_PACKED
+        font_prefix = 0
+    else:
+        font_prefix = SOURCE_FONT_OFFSET
+        font = dat[:font_prefix + SOURCE_FONT_SIZE]
     # Legacy fonts store LUT indices after a nonzero 10-byte LUT; current fonts
     # store each 4px row pattern directly and leave those 10 bytes zero.
-    legacy = any(font[:10])
-    assert not legacy or all(n < 10 for b in font[10:] for n in (b >> 4, b & 15))
-    glyphs = [bytes(font[n] if legacy else n * 0x11 for b in font[10+i*3:13+i*3]
-                    for n in (b >> 4, b & 15)) for i in range(96)]
+    legacy = not compact_font and any(font[:font_prefix])
+    glyph_count = (len(font) - font_prefix) // 3  # glyphs 32..31+glyph_count
+    glyph_end = 32 + glyph_count
+    assert not legacy or all(n < 10 for b in font[font_prefix:] for n in (b >> 4, b & 15))
+    glyphs = [bytes(font[n] if legacy else n * 0x11 for b in font[font_prefix+i*3:font_prefix+i*3+3]
+                    for n in (b >> 4, b & 15)) for i in range(glyph_count)]
     kernels = section(render, '_compute_screen_base:', '; ===')
     kernels += section(core, '_l_mul32:', '    ret') + '    ret\n'
     kernels += section(render, 'blank_glyph:', '; =============================================================================\n; GRAPHICS SYSTEM - FUNCTIONS')
-    kernels += section(render, '_print_line64_fast:', '; -----------------------------------------------------------------------------\n; void print_status')
-    kernels += section(render, 'p64_get_scr_base:', '_draw_big_char:')
-    kernels += section(render, 'dbc_add_col:', 'dbc_left_core:')
-    kernels += section(screen, '_fast_fill_attr:', '; ===')
+    kernels += section(render, 'plf_regs:', '; -----------------------------------------------------------------------------\n; void print_status')
+    per_char = section(render, 'p64_get_scr_base:', '_draw_big_char:')
+    kernels += per_char
+    if 'dbc_add_col:' not in per_char:  # before p64_get_scr_base fell through into it
+        kernels += section(render, 'dbc_add_col:', 'dbc_left_core:')
+    kernels += section(screen, 'fast_fill_32:', '; ===')
     kernels += section(screen, '_scroll_main_zone:', '; =============================================================================\n; void main_newline')
     dma_body = None
     if args.next_target:
@@ -61,22 +74,30 @@ def main():
         kernels = kernels[:start] + 'smz_copy16n:\n    ldir\n    ret\n' + kernels[end:]
     if 'render_poll_rx:' in screen:
         kernels += section(screen, 'render_poll_rx:', 'ENDIF')
-    definitions = '''
-font_lut equ 0x70f8
-font64_packed equ font_lut+10
+    definitions = f'''
+font_lut equ 0x70c0
+font64_packed equ font_lut+{font_prefix}
 glyph_buffer equ 0x5bc0
-plf_left_buf equ 0x5bc8
 plf_attr_val equ 0x5bd0
 plf_y_val equ 0x5bd1
-_plf_start_byte equ 0x7100+298
+_plf_start_byte equ 0x722a
 _plf_pair_count equ _plf_start_byte+1
 _current_attr equ _plf_start_byte+2
+_theme_attrs equ 0x7240
 _g_ps64_y equ 0x7230
 _g_ps64_col equ 0x7231
 _g_ps64_attr equ 0x7232
 cache_scr_base equ 0x5bba
 cache_atr_base equ 0x5bbc
 cache_row_y equ 0x5bbe
+; Split view: these kernels run with pane_split 0 (the pane scroll has its own
+; test, tools/test_split_scroll_cpu.py).
+_pane_split equ 0x7233
+; No paged overlay is executing: the scroll opens its interrupt window.
+_spxn_rom_held equ 0x7234
+_next_overlay_active equ 0x7234
+scroll_pane:
+    jp 0
 ___sdcc_enter_ix:
     pop hl
     push ix
@@ -118,7 +139,7 @@ poll_di:
             assert result.returncode == 0, result.stdout + result.stderr
             memory = bytearray(65536)
             memory[0x4000:0x5c00] = bytes((i*37 ^ (i>>8) ^ 165)&255 for i in range(0x1c00))
-            memory[0x70f8:0x70f8+298] = font
+            memory[0x70c0:0x70c0+len(font)] = font
             code = (tmp/'code.bin').read_bytes()
             memory[0x8000:0x8000+len(code)] = code
             if setup:
@@ -133,7 +154,7 @@ poll_di:
             return before, after[:65536], int(re.findall(r'\d+', result.stdout)[-1])
 
         body = '    ld ix,0x1234\n    ld iy,0x5678\n'
-        for i in range(96):
+        for i in range(glyph_count):
             body += f'''    ld bc,0xabcd
     ld a,{i+32}
     call unpack_glyph
@@ -144,28 +165,31 @@ poll_di:
 '''
         body += '    ld (0x73f0),ix\n    ld (0x73f2),iy\n    ld (0x73f4),sp\n'
         _, after, cycles = run(body)
-        assert after[0x6000:0x6240] == b''.join(glyphs)
-        assert after[0x7400:0x74c0] == b'\xcd\xab'*96
+        assert after[0x6000:0x6000+glyph_count*6] == b''.join(glyphs)
+        assert after[0x7400:0x7400+glyph_count*2] == b'\xcd\xab'*glyph_count
         assert after[0x73f0:0x73f6] == b'\x34\x12\x78\x56\x00\xff'
-        print(f'96 glyphs + copy/ABI harness: {cycles} T')
+        print(f'{glyph_count} glyphs + copy/ABI harness: {cycles} T')
 
         def addr(row, scan):
             return 0x4000 + ((row & 24)<<8) + ((row & 7)<<5) + scan*256
 
-        for row, start, count, data in [(19,0,0,b'A'*64), (3,0,0,b''), (7,3,0,bytes(range(32,128))), (19,31,0,b'AZ'), (19,32,0,b''), (19,0,4,b'A'*8)]:
+        pairs = [(19,0,0,b'A'*64), (3,0,0,b''), (7,3,0,bytes(range(32,128))),
+                 (19,31,0,b'AZ'), (19,32,0,b''), (19,0,4,b'A'*8),
+                 (7,0,0,b'\x01A\x80B\x7f\xffA'), (7,0,0,b'A'), (7,0,0,bytes(range(126,glyph_end))+b'\x87\xd0A')]
+        # Every glyph appears on both sides of a packed screen byte.
+        for first in range(32, glyph_end, 32):
+            pairs.append((7,0,0,bytes(c for c in range(first, first + 32) for _ in range(2))))
+        for row, start, count, data in pairs:
             def setup(memory):
                 memory[0x6000:0x6000+len(data)+1] = data+b'\0'
                 memory[0x722a] = start
                 memory[0x722b] = count
             body = f'''    ld ix,0x1234
     ld iy,0x5678
-    ld bc,0x4760
-    push bc
-    ld hl,{row}
-    push hl
-    call _print_line64_fast
-    pop bc
-    pop bc
+    ld a,{row}
+    ld de,0x6000
+    ld c,0x47
+    call plf_regs
     ld (0x73f0),ix
     ld (0x73f2),iy
     ld (0x73f4),sp
@@ -175,7 +199,7 @@ poll_di:
             if start < 32:
                 for pair in range(start,min(32,start+count) if count else 32):
                     chars = data[(pair-start)*2:(pair-start)*2+2].ljust(2,b'\0')
-                    rows = [glyphs[c-32] if 32 <= c < 128 else bytes(6) for c in chars]
+                    rows = [glyphs[c-32] if 32 <= c < glyph_end else bytes(6) for c in chars]
                     for scan in range(8):
                         value = 0 if scan in (0,7) else ((rows[0][scan-1]&240)|(rows[1][scan-1]&15))
                         expected[addr(row,scan)+pair-0x4000] = value
@@ -187,7 +211,10 @@ poll_di:
             assert after[0x7301] == (pairs//4 if polls_uart else 0)
             print(f'line row={row} start={start} bytes={len(data)}: {cycles} T, polls={after[0x7301]}')
 
-        for row, start, data in [(7, 1, bytes(range(33, 96))), (19, 0, b'Hi, ~a \x01z\x7f!' + bytes(range(96, 128)))]:
+        # Rows 7 and 8 have screen row bases $E0 and $00; row 8 opens on a
+        # space, so the cache miss lands on the clear path.
+        for row, start, data in [(7, 1, bytes(range(33, 96))), (19, 0, b'Hi, ~a \x01z\x7f!\x87' + bytes(range(96, glyph_end))),
+                                 (8, 0, b' Az' + b'm' * 58 + b'yZ ')]:
             def setup(memory):
                 memory[0x6000:0x6000+len(data)+1] = data+b'\0'
             body = f"""    ld ix,0x1234
@@ -223,7 +250,7 @@ pc_done:
             for i, c in enumerate(data):
                 col = start + i
                 keep, take = (0x0f, 0xf0) if col % 2 == 0 else (0xf0, 0x0f)
-                glyph = glyphs[c-32] if 33 <= c < 128 else None
+                glyph = glyphs[c-32] if 33 <= c < glyph_end else None
                 for scan in range(8):
                     off = addr(row, scan) + col//2 - 0x4000
                     value = expected[off] & keep
@@ -236,7 +263,8 @@ pc_done:
             print(f'per-char row={row} start={start} chars={len(data)}: {cycles} T')
 
         def scroll_setup(memory):
-            memory[0x722c] = 0x47
+            memory[0x722c] = 0x07
+            memory[0x7245] = 0x38
         before, after, cycles = run('    call _scroll_main_zone', scroll_setup)
         expected = bytearray(before[0x4000:0x5b00])
         for row in range(3,20):
@@ -244,7 +272,7 @@ pc_done:
                 offset = addr(row,scan)-0x4000
                 expected[offset:offset+32] = before[addr(row+1,scan):addr(row+1,scan)+32] if row < 19 else bytes(32)
             offset = 0x1800+row*32
-            expected[offset:offset+32] = before[0x4000+offset+32:0x4000+offset+64] if row < 19 else b'\x47'*32
+            expected[offset:offset+32] = before[0x4000+offset+32:0x4000+offset+64] if row < 19 else b'\x38'*32
         assert after[0x4000:0x5b00] == expected
         assert after[0x7300] == 0
         assert after[0x7301] == (41 if polls_uart else 0)

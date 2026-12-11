@@ -4,12 +4,13 @@
 ;; overlay_slot (512B, aliased to rx_line) available as scratch data buffer for overlays.
 
 SECTION code_user
+INCLUDE "../include/memory_map.inc"
 
 EXTERN _ring_buffer
 EXTERN _rb_head
 EXTERN _rb_tail
 EXTERN _rx_pos
-EXTERN _esx_fopen
+EXTERN _ovl_open
 EXTERN _esx_fread
 EXTERN _esx_fclose
 EXTERN _esx_fseek_set
@@ -17,6 +18,8 @@ EXTERN _esx_handle
 EXTERN _esx_buf
 EXTERN _esx_count
 EXTERN _esx_result
+EXTERN _overlay_slot
+EXTERN _overlay_mode
 EXTERN _ui_err
 EXTERN _net_pump_rx
 EXTERN _rx_overflow
@@ -26,26 +29,52 @@ EXTERN ___sdcc_enter_ix
 
 IFDEF SPECTALK_SPECTRANEXT
 EXTERN _spxn_rom_held
-EXTERN _ovl_open
+EXTERN _spxn_inbox_page
 PUBLIC _spxn_overlay_page
 PUBLIC _spxn_page_ready
+PUBLIC _spxn_work_page
 
-OVL_CODE_BASE       EQU 0x2000
-SPXN_PAGEIN         EQU 0x3FF9
-SPXN_PAGEOUT        EQU 0x007C
-SPXN_SET_PAGE_B     EQU 0x3E36
+OVL_CODE_BASE       EQU MM_SPXN_PAGE_B
 
 SECTION bss_user
 _spxn_overlay_page: defs 1
 _spxn_page_ready:   defs 1
 spxn_call_scratch:  defs 2
+_spxn_work_page:    defs 1
+; Fixed cache slots: SPCTLK1 and SPCTLK5. Page 0 = untried, $FF = unavailable;
+; length 0 = not published. Reservations survive reconnects for the process.
+spxn_cache_help:    defs 3
+spxn_cache_config:  defs 3
 
 SECTION code_user
 ELSE
 OVL_CODE_BASE       EQU _ring_buffer
+OVL_BANK_IDS        EQU 10
+IFDEF SPECTALK_CLASSIC128
+; 128K cache: after its first SD load each atlas payload except startup-only
+; SPCTLK9 stays in bank 4 (ids 0-7) or bank 6 (id 9) at 0xC000 + (id & 7) * 2048.
+; Both banks are uncontended on 128K/+2, so a paged copy cannot meet the
+; I-register snow fault there; the +2A/+3 gate array has no such fault.
+OVL_BANK_NORMAL     EQU MM_128_PORT_NORMAL ; ROM 1 (ROM 3 on +2A/+3), bank 0
+OVL_BANK_CHUNK      EQU 64
+OVL_BOUNCE          EQU MM_OVL_BOUNCE ; Classic-free Printer Buffer $5B80..$5BBF
+ENDIF
 SECTION bss_user
 PUBLIC _overlay_exec_active
 _overlay_exec_active: defs 1
+IFDEF SPECTALK_CLASSIC128
+PUBLIC _ovl_bank_ok
+_ovl_bank_ok:       defs 1          ; nonzero once crt_init proves banks 4 and 6
+obc_src_port:       defs 1          ; 0x7FFD value while reading the source
+obc_dst_port:       defs 1          ; 0x7FFD value while writing the destination
+ENDIF
+ovl_ext_len:        defs 2          ; SPCTLK11: 128K bank 6 (_dat_ram=1), extended divMMC (16), or 128 KiB divMMC (10)
+ovl_bank_len:       defs 2 * OVL_BANK_IDS   ; 0 = unfilled, $8000 = failed store until restart
+PUBLIC _wire_bank_ready
+DEFC _wire_bank_ready = ovl_bank_len + 17 ; unused startup id 8 length, high byte
+PUBLIC _dat_ram, _dat_len
+_dat_ram:           defs 1          ; DAT backing: 0 SD, 1 Spectrum 128K, 2 extended divMMC, 3 partial divMMC
+_dat_len:           defs 2          ; bytes of SPECTALK.DAT in those banks
 SECTION code_user
 ENDIF
 
@@ -61,12 +90,37 @@ SPXN_BOOTSTRAP_LOAD_SIZE EQU OVL_ATLAS_HEADER_LEN + SPXN_BOOTSTRAP_SIZE
 
 _overlay_exec:
     call ___sdcc_enter_ix
-    call _net_pump_rx
+    ; ABOUT already drained the ring; leave new bytes in the transport.
+    ld a, (_overlay_mode)
+    cp 2
+    jr z, ovl_rx_drained
+    cp 7                    ; Inbox caller waits for empty ring and no partial line.
+    call nz, _net_pump_rx
+ovl_rx_drained:
+    ld a, (ix+4)
+    call ovl_spxn_cache_slot
+    jr c, ovl_spxn_miss
+    inc hl
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    ld a, d
+    or e
+    jr z, ovl_spxn_miss
+    ld (ovl_loaded_len), de
+    dec hl
+    dec hl
+    ld a, (hl)
+    ld (_spxn_overlay_page), a
+    jp ovl_spxn_rx_preserved
 
+ovl_spxn_miss:
+    call ovl_spxn_load_page
+    jp c, ovl_spxn_exec_fail
     call _ovl_open
     ld a, (_esx_handle)
     or a
-    jr z, ovl_spxn_exec_fail
+    jp z, ovl_spxn_exec_fail
 
     ld hl, _ring_buffer
     ld (_esx_buf), hl
@@ -77,12 +131,47 @@ _overlay_exec:
     ld de, SPXN_BOOTSTRAP_LOAD_SIZE
     or a
     sbc hl, de
-    jr nz, ovl_spxn_exec_fail_close
+    jp nz, ovl_spxn_exec_fail_close
 
+    ld a, (_ring_buffer + 5)
+    or a
+    jp z, ovl_spxn_exec_fail_close
+    cp 15               ; the complete table must fit the 64-byte header
+    jp nc, ovl_spxn_exec_fail_close
+    ld hl, (_ring_buffer + 6)
+    ld de, OVL_ATLAS_HEADER_LEN
+    or a
+    sbc hl, de
+    jp nz, ovl_spxn_exec_fail_close
+    ; An atlas without the bootstrap (Classic, native Next) has its first
+    ; payload right after the header: never run that payload as one. A later
+    ; offset passes: the bootstrap's boot_select bounds the image it loads.
+    ld hl, (_ring_buffer + 8)
+    ld de, SPXN_BOOTSTRAP_LOAD_SIZE
+    sbc hl, de              ; carry clear: the header length matched
+    jp c, ovl_spxn_exec_fail_close
     ld a, (ix+4)
     call _ring_buffer + SPXN_BOOTSTRAP_OFFSET
-    jr c, ovl_spxn_exec_fail
-
+    jp c, ovl_spxn_exec_fail
+    call ovl_spxn_validate
+    jp c, ovl_spxn_exec_fail
+    ld a, (ix+4)
+    call ovl_spxn_cache_slot
+    jr c, ovl_spxn_loaded
+    ld a, (hl)
+    or a
+    jr z, ovl_spxn_loaded
+    cp $FF
+    jr z, ovl_spxn_loaded
+    inc hl
+    ld de, (ovl_loaded_len)
+    ld (hl), e
+    inc hl
+    ld (hl), d           ; publish only the completely read, validated image
+ovl_spxn_loaded:
+    ld a, (_overlay_mode)
+    cp 2
+    jr z, ovl_spxn_rx_preserved
     ; The bootstrap overwrote ring_buffer. Preserve the existing fragmented
     ; line contract before handing control to Page B.
     ld hl, (_rb_head)
@@ -102,6 +191,19 @@ _overlay_exec:
 ovl_spxn_rx_ready:
     ld (hl), a
 
+ovl_spxn_rx_preserved:
+    ; A hit leaves queued ring bytes intact, but overlay_slot still aliases
+    ; rx_line. Keep fragmented input discarded until its next LF.
+    ld a, (_overlay_mode)
+    cp 2
+    jr z, ovl_spxn_args
+    ld hl, (_rx_pos)
+    ld a, h
+    or l
+    jr z, ovl_spxn_args
+    ld a, 1
+    ld (_rx_overflow), a
+ovl_spxn_args:
     ld a, (ix+5)
     ld (spxn_call_scratch), a
     pop ix
@@ -115,25 +217,169 @@ ovl_spxn_exec_fail_close:
     call _esx_fclose
     call _input_cache_invalidate
 ovl_spxn_exec_fail:
+    ld a, (_overlay_mode)
+    cp 2
+    jr z, ovl_spxn_fail_rx_preserved
+    xor a
+    ld (_overlay_slot), a
+ovl_spxn_fail_rx_preserved:
     ld hl, 0
     ld (ovl_loaded_len), hl
     pop ix
+    ; A failed fill may have overwritten the ring before reaching Page B.
+    ; Keep the existing failure cleanup's ring-discard contract.
+    ld a, (_spxn_work_page)
+    ld (_spxn_overlay_page), a
     pop de
     pop bc
     push de
     call _overlay_exit_full
     ld hl, ovl_err_msg
     jp _ui_err
+
+; A = atlas id. Carry clear / HL = fixed three-byte slot for reusable images.
+; ABOUT, startup and Inbox always use the separate work page.
+ovl_spxn_cache_slot:
+    ld hl, spxn_cache_help
+    or a
+    ret z
+    ld hl, spxn_cache_config
+    cp 4
+    ret z
+    scf
+    ret
+
+; Ensure the original work page first, then try one extra page per cache slot.
+; A failed optional reservation is remembered, so reconnects never retry it.
+ovl_spxn_load_page:
+    ld a, (_spxn_work_page)
+    or a
+    jr nz, ovl_spxn_work_ready
+    call ovl_spxn_reserve
+    ret c
+    ld (_spxn_work_page), a
+    ld hl, _spxn_page_ready
+    ld (hl), 1
+ovl_spxn_work_ready:
+    ld (_spxn_overlay_page), a
+    ld a, (ix+4)
+    call ovl_spxn_cache_slot
+    jr c, ovl_spxn_work_only
+    ; Inbox is essential: never consume its page for this optional cache.
+    ; A deferred slot stays untried until startup has reserved the Inbox.
+    ld a, (_spxn_inbox_page)
+    or a
+    jr z, ovl_spxn_work_only
+    ld a, (hl)
+    or a
+    jr nz, ovl_spxn_cache_page
+    push hl
+    call ovl_spxn_reserve
+    pop hl
+    jr nc, ovl_spxn_cache_reserved
+    ld a, $FF
+ovl_spxn_cache_reserved:
+    ld (hl), a
+ovl_spxn_cache_page:
+    cp $FF
+    jr z, ovl_spxn_work_only
+    ld (_spxn_overlay_page), a
+ovl_spxn_work_only:
+    or a
+    ret
+
+ovl_spxn_reserve:
+    push ix
+    push iy
+    di
+    call SPXN_PAGEIN
+    ld a, $53           ; nonzero owner, shared with the original work page
+    call SPXN_RESERVE_PAGE
+    push af
+    call SPXN_PAGEOUT
+    pop af
+    pop iy
+    pop ix
+    ret
+
+; Validate every entry before a freshly loaded image can become a cache hit.
+; No read or copy runs while Page B is mapped here.
+ovl_spxn_validate:
+    call ovl_spxn_pagein
+    ld hl, OVL_CODE_BASE
+    ld b, (hl)
+    ld a, b
+    or a
+    jr z, ovl_spxn_image_bad
+    inc hl
+    ld a, (hl)
+    or a
+    jr nz, ovl_spxn_image_bad
+    inc hl
+ovl_spxn_validate_entry:
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    inc hl
+    push hl
+    push bc
+    call ovl_entry_in_loaded
+    pop bc
+    pop hl
+    jr c, ovl_spxn_image_bad
+    djnz ovl_spxn_validate_entry
+    or a
+    jr ovl_spxn_image_done
+ovl_spxn_image_bad:
+    scf
+ovl_spxn_image_done:
+    push af
+    call ovl_spxn_pageout
+    pop af
+    ret
 ELSE
 _overlay_exec:
     call ___sdcc_enter_ix
 
     ; Drain UART before overlay (ring_buffer will be overwritten)
-    call _net_pump_rx
+    ; ABOUT already drained the ring; CTS holds new bytes outside this buffer.
+    ld a, (_overlay_mode)
+    cp 2
+    jr z, ovl_rx_drained
+    cp 7                    ; Inbox caller waits for empty ring and no partial line.
+    call nz, _net_pump_rx
+ovl_rx_drained:
 
-    ; Open SPECTALK.OVL
-    ld hl, ovl_filename
-    call _esx_fopen
+    ; 128K banks or divMMC RAM: copy the image cached by this id's first SD load.
+    ld a, (ix+4)
+    call ovl_bank_slot
+    jr c, ovl_open
+    ld c, (hl)
+    inc hl
+    ld b, (hl)
+    ld e, a
+    ld a, b
+    or c
+    jr z, ovl_open
+    ld (ovl_loaded_len), bc
+    ld a, e
+    push hl            ; cache-length high byte, before HL becomes the bank source
+    ld h, d
+    ld l, 0
+    ld de, _ring_buffer
+    call ovl_bank_fetch
+    pop hl
+    jp nc, ovl_read_ok
+    ; Revoke the stale image even if the following SD load fails. A successful
+    ; SD read may still recache it if the bank has recovered meanwhile.
+    xor a
+    ld (hl), a
+    dec hl
+    ld (hl), a
+
+ovl_open:
+    ; Rewind the SPECTALK.OVL handle opened at startup.
+    call _ovl_open
     ld a, (_esx_handle)
     or a
     jp z, ovl_fail
@@ -149,19 +395,25 @@ _overlay_exec:
     ld hl, (_esx_result)
     ld a, h
     or a
-    jr nz, ovl_fail_close
+    jp nz, ovl_fail_close
     ld a, l
     cp OVL_ATLAS_HEADER_LEN
-    jr nz, ovl_fail_close
+    jp nz, ovl_fail_close
 
     ; Resolve ovl_id to payload offset/size, then seek to that payload.
     call ovl_atlas_select
-    jr c, ovl_fail_close
+    jp c, ovl_fail_close
     call _esx_fseek_set
-    jr c, ovl_fail_close
+    jp c, ovl_fail_close
 
 ovl_read:
-    ; Read the exact overlay payload into ring_buffer.
+    ld a,(ix+4)
+    cp 8
+    jr nz,ovl_read_normal
+    ld hl,MM_SPCTLK9_BASE
+    ld (_esx_buf),hl
+ovl_read_normal:
+    ; Read the exact overlay payload into its execution area.
     call _esx_fread
     call _esx_fclose
     call _input_cache_invalidate
@@ -171,30 +423,64 @@ ovl_read:
     ld de, (ovl_loaded_len)
     or a
     sbc hl, de
-    jr nz, ovl_fail
+    jp nz, ovl_fail
+
+    ; Keep this image before it runs; later loads skip the SD card.
+    ld a, (ix+4)
+    call ovl_bank_slot
+    jr c, ovl_read_ok
+    push hl
+    ld e, 0
+    ld hl, _ring_buffer
+    ld bc, (ovl_loaded_len)
+    call ovl_bank_store
+    pop hl
+    ld bc, $8000       ; use SD for this slot after eight failed store attempts
+    jr c, ovl_cache_len
+    ld bc, (ovl_loaded_len)
+ovl_cache_len:
+    ld (hl), c
+    inc hl
+    ld (hl), b
 ovl_read_ok:
+    ld a,(ix+4)
+    cp 8
+    jr nz,ovl_regular_entry
+    ld a,(ix+5)
+    or a
+    jp nz,ovl_fail
+    ld hl,(ovl_loaded_len)
+    ld de,12                 ; complete fixed entry shim, never stale code
+    or a
+    sbc hl,de
+    jp c,ovl_fail
+    ld hl,(MM_SPCTLK9_BASE)
+    dec hl
+    ld a,h
+    or l
+    jp nz,ovl_fail
+    ld hl,(MM_SPCTLK9_BASE + 2)
+    ld de,MM_SPCTLK9_BASE + 4
+    or a
+    sbc hl,de
+    jp nz,ovl_fail
+    push de
+    jr ovl_entry_ready
+ovl_regular_entry:
 
     ; Validate entry_id and use a 16-bit table index (255 entries fit).
     ld a, (ix+5)        ; entry_id
     ld hl, _ring_buffer
-    cp (hl)             ; compare entry_id vs entry_count (low byte)
-    jr nc, ovl_fail     ; entry_id >= entry_count -> invalid
-
-    ; Look up entry point: ring_buffer[2 + entry_id*2]
-    ld e, a
-    ld d, 0
-    sla e
-    rl d
-    ld hl, _ring_buffer + 2
-    add hl, de
-    ld e, (hl)
-    inc hl
-    ld d, (hl)          ; DE = absolute entry address
-    ; Reject corrupted entry pointers outside the loaded overlay body.
-    call ovl_entry_in_loaded
+    cp (hl)
+    jr nc, ovl_fail
+    call ovl_entry_lookup
     jr c, ovl_fail
     push de             ; preserve entry address while RX cleanup uses DE
+ovl_entry_ready:
 
+    ld a, (_overlay_mode)
+    cp 2
+    jr z, ovl_rx_preserved
     ; The overlay has overwritten ring_buffer. Drop any pre-load UART bytes
     ; that were in the ring, and mark overflow if that discarded a fragment.
     ld hl, (_rb_head)
@@ -214,6 +500,7 @@ ovl_read_ok:
 ovl_write_rx_overflow:
     ld (hl), a
 
+ovl_rx_preserved:
     ; Callee cleanup: restore IX, remove params, jump to overlay
     pop hl              ; HL = entry address
     pop ix              ; restore IX
@@ -227,6 +514,12 @@ ovl_fail_close:
     jr ovl_fail
 
 ovl_fail:
+    ld a, (_overlay_mode)
+    cp 2
+    jr z, ovl_fail_rx_preserved
+    xor a
+    ld (_overlay_slot), a
+ovl_fail_rx_preserved:
     ld hl, 0
     ld (ovl_loaded_len), hl
     pop ix
@@ -300,7 +593,7 @@ ovl_atlas_select:
     or c
     jr z, ovl_atlas_bad
     ld a, b
-    cp 8
+    cp MM_RING_SIZE >> 8 ; the payload runs from the ring
     jr c, ovl_atlas_size_ok
     jr nz, ovl_atlas_bad
     ld a, c
@@ -319,6 +612,262 @@ ovl_atlas_size_ok:
 ovl_atlas_bad:
     scf
     ret
+
+PUBLIC pre_dots, pre_spin
+PRE_RING_LAST EQU $594E
+; Turn the ring one cell clockwise: each cell takes the colour of the cell
+; before it, cell 0 the last cell's. Keeps BC, HL and IX.
+pre_spin:
+    push bc
+    push hl
+    ld hl,PRE_RING_LAST
+    ld c,(hl)
+    ld de,pre_dots
+    ld b,8
+pre_spin_cell:
+    ld a,(de)
+    ld l,a                      ; H stays 0x59, as in pre_dot
+    ld a,(hl)
+    ld (hl),c
+    ld c,a
+    inc de
+    inc de
+    inc de
+    inc de
+    djnz pre_spin_cell
+    pop hl
+    pop bc
+    ret
+
+; Ring cells clockwise from the top: pixel address of the first dot row, wide
+; mask, start colour (head 0x47, then 0x07 and 0x05 behind it, the rest 0x01).
+pre_dots:
+    defw 0x4A4F                 ; col 15 row 10, from scanline 2
+    defb 0x3C, 0x47
+    defw 0x4C50                 ; col 16 row 10, from scanline 4
+    defb 0xF0, 0x01
+    defw 0x4A70                 ; col 16 row 11, from scanline 2
+    defb 0x3C, 0x01
+    defw 0x4890                 ; col 16 row 12, from scanline 0
+    defb 0xF0, 0x01
+    defw 0x4A8F                 ; col 15 row 12, from scanline 2
+    defb 0x3C, 0x01
+    defw 0x488E                 ; col 14 row 12, from scanline 0
+    defb 0x0F, 0x01
+    defw 0x4A6E                 ; col 14 row 11, from scanline 2
+    defb 0x3C, 0x05
+    defw 0x4C4E                 ; col 14 row 10, from scanline 4
+    defb 0x0F, 0x07
+; A = atlas id. With a cache bank for it, return CF clear, HL = its
+; ovl_bank_len entry, D = slot address high byte and A = the port value:
+; 0x7FFD on 128K or $E3 CONMEM on 48K divMMC. SPCTLK9 (id 8) runs from
+; $4000 at startup only and is never cached.
+PUBLIC ovl_bank_slot
+IFDEF SPECTALK_CLASSIC128
+ovl_bank_slot:
+    ld e, a
+    ld a, (_ovl_bank_ok)
+    or a
+    scf
+    ret z               ; locked 48 mode, unwritable or aliased banks: SD only
+    ld a, e
+    cp 10
+    jr nz, ovl_standard_slot
+    ld hl, ovl_ext_len
+    ld a, (_dat_ram)
+    dec a               ; bank 6 $D000 is free once 128K DAT lives in banks 1/3/7
+    jr nz, ovl_slot_unavailable
+    ld d, MM_128_EARTH_HI ; bank 6 $D000..$D7FF
+    ld a, MM_128_PORT_DATA
+    or a                ; CF clear
+    jr ovl_slot_available
+ovl_standard_slot:
+    cp OVL_BANK_IDS
+    ccf
+    ret c
+    cp 8
+    scf
+    ret z
+    ld hl, ovl_bank_len
+    add a, a
+    add a, l
+    ld l, a
+    adc a, h
+    sub l
+    ld h, a
+    ld a, e
+    and 7
+    rlca
+    rlca
+    rlca
+    add a, MM_128_SLOT_HI
+    ld d, a
+    ld a, e
+    and 8
+    rrca
+    rrca
+    or MM_128_PORT_OVL  ; bank 4 for ids 0-7, bank 6 for id 9; CF clear
+ovl_slot_available:
+    inc hl
+    bit 7, (hl)
+    dec hl
+    ret z
+ovl_slot_unavailable:
+    scf
+    ret
+ELSE
+ovl_bank_slot:
+    cp 10
+    jr nz, ovl_standard_slot
+    ld hl, ovl_ext_len
+    ld d, $30           ; bank 16 (extended) or bank 10 (128 KiB) at $3000..$37FF
+    ld a, (_dmc_extended)
+    or a                ; CF clear
+    ld a, MM_DMC_PORT_DAT
+    jr nz, ovl_dmc_available
+    ld a, (_dmc_bank_ok)
+    and 4               ; CF clear
+    jr z, ovl_dmc_unavailable
+    ld a, MM_DMC_PORT_OVL11
+    jr ovl_dmc_available
+ovl_standard_slot:
+    ld e, a
+    cp OVL_BANK_IDS
+    ccf
+    ret c
+    cp 8
+    scf
+    ret z
+    ld hl, ovl_bank_len
+    add a, a
+    add a, l
+    ld l, a
+    adc a, h
+    sub l
+    ld h, a
+    ld a, (_dmc_bank_ok)
+    sub 1
+    ret c               ; no claimed divMMC banks: SD only
+    push hl
+    ld hl, ovl_dmc_slots
+    ld d, 0
+    add hl, de
+    add hl, de
+    ld a, (hl)
+    inc hl
+    ld d, (hl)
+    pop hl
+    or a
+    jr z, ovl_dmc_unavailable
+ovl_dmc_available:
+    inc hl
+    bit 7, (hl)         ; the high bit marks a slot whose eight stores failed
+    dec hl
+    ret z               ; A = port, HL = length, CF clear
+ovl_dmc_unavailable:
+    scf
+    ret
+
+; divMMC slot per atlas id: port $E3 value and window high byte (0 = SD only).
+; Three 2 KiB images per overlay bank, below bank 15's Inbox at $3800.
+ovl_dmc_slots:
+    defb MM_DMC_PORT_OVL_A, MM_DMC_WINDOW_HI, MM_DMC_PORT_OVL_A, MM_DMC_WINDOW_HI + 8, MM_DMC_PORT_OVL_A, MM_DMC_WINDOW_HI + 16 ; ids 0-2: bank 11
+    defb MM_DMC_PORT_OVL_B, MM_DMC_WINDOW_HI, MM_DMC_PORT_OVL_B, MM_DMC_WINDOW_HI + 8, MM_DMC_PORT_OVL_B, MM_DMC_WINDOW_HI + 16 ; ids 3-5: bank 14
+    defb MM_DMC_PORT_DATA, MM_DMC_WINDOW_HI, MM_DMC_PORT_DATA, MM_DMC_WINDOW_HI + 8 ; ids 6-7: bank 15
+    defb 0, 0                                 ; id 8: startup only
+    defb MM_DMC_PORT_DATA, MM_DMC_WINDOW_HI + 16 ; id 9: bank 15
+ENDIF
+
+; HL = source, DE = destination, BC = length (1..2048), A = the bank's port
+; value from ovl_bank_slot. Fetch reads the source from that bank, store
+; writes the destination there. 48K divMMC copies directly through dmc_copy;
+; 128K banks copy through the 64-byte bounce, then invalidate the input cache.
+PUBLIC ovl_bank_fetch, ovl_bank_store
+IFDEF SPECTALK_CLASSIC48
+EXTERN _dmc_bank_ok, _dmc_extended, dmc_copy
+ovl_bank_fetch:
+    jp dmc_copy
+ovl_bank_store:
+    jp dmc_copy
+ELSE
+ovl_bank_fetch:
+    ld (obc_src_port), a
+    ld a, OVL_BANK_NORMAL
+    ld (obc_dst_port), a
+    jr obc_chunk
+ovl_bank_store:
+    ld (obc_dst_port), a
+    ld a, OVL_BANK_NORMAL
+    ld (obc_src_port), a
+obc_chunk:
+    push bc             ; bytes left
+    ld a, b
+    or a
+    jr nz, obc_full
+    ld a, c
+    cp OVL_BANK_CHUNK
+    jr c, obc_size
+obc_full:
+    ld bc, OVL_BANK_CHUNK
+obc_size:
+    push bc
+    push de
+    ld de, OVL_BOUNCE
+    ld a, (obc_src_port)
+    call ovl_bank_ldir  ; HL = next source
+    pop de
+    pop bc
+    push bc
+    push hl
+    ld hl, OVL_BOUNCE
+    ld a, (obc_dst_port)
+    call ovl_bank_ldir  ; DE = next destination
+    pop hl
+    pop bc
+    ex (sp), hl         ; HL = bytes left, (SP) = next source
+    sbc hl, bc          ; ovl_bank_ldir returns CF clear
+    ld b, h
+    ld c, l
+    pop hl
+    jr nz, obc_chunk
+    call _input_cache_invalidate
+    or a                ; CF clear: the 128K copy cannot fail
+    ret
+
+; Paging a bank at 0xC000 hides code_user, BSS, the ring and the stack, so
+; this LDIR runs from code_home under the mainline DI contract: between its
+; two OUTs it touches only registers and the LDIR source and destination.
+; SP drops below the bounce meanwhile: an NMI then stacks into the input
+; cache instead of a cached image in the paged bank.
+; A = 0x7FFD value (0x10/0x14/0x16); destroys BC'. Returns CF clear with
+; ROM 1 (ROM 3 on +2A/+3) and bank 0 paged. The bank-0 half needs only LDIR.
+; HL' retains the main SP while paged; its original value stays on the bank-0
+; stack and is restored before returning. LDIR preserves CP's Z flag.
+SECTION code_home
+ovl_bank_ldir:
+    cp OVL_BANK_NORMAL
+    jr z, obc_ldir
+    exx
+    push hl
+    ld hl, 0
+    add hl, sp
+    ld sp, OVL_BOUNCE
+    ld bc, 0x7ffd       ; OUT (n), A would emit 0x1xFD, which +2A/+3 decode as 0x1FFD
+    out (c), a
+    exx
+obc_ldir:
+    ldir
+    ret z
+    exx
+    ld a, OVL_BANK_NORMAL
+    out (c), a
+    ld sp, hl
+    pop hl
+    exx
+    ret
+ovl_bank_ldir_end:
+SECTION code_user
+ENDIF
 ENDIF
 
 ; void overlay_call(uint8_t entry_id) __z88dk_fastcall
@@ -326,6 +875,9 @@ ENDIF
 ; No disk I/O.
 ; Used for per-frame animation ticks while overlay is resident.
 PUBLIC _overlay_call
+IFDEF SPECTALK_SPECTRANEXT
+_overlay_call_timed:
+ENDIF
 _overlay_call:
 IFDEF SPECTALK_SPECTRANEXT
     ld      a, l
@@ -333,19 +885,9 @@ IFDEF SPECTALK_SPECTRANEXT
 ELSE
     ld      a, l             ; entry_id (fastcall: param in L)
     ld      hl, _ring_buffer
-    cp      (hl)             ; entry_id < entry_count?
-    ret     nc               ; invalid/corrupt table -> ignore safely
-    ld      e, a
-    ld      d, 0
-    sla     e
-    rl      d
-    ld      hl, _ring_buffer + 2
-    add     hl, de
-    ld      e, (hl)
-    inc     hl
-    ld      d, (hl)          ; DE = entry function address
-    ; Reject corrupt entry pointers outside the resident overlay body.
-    call    ovl_entry_in_loaded
+    cp      (hl)
+    ret     nc
+    call    ovl_entry_lookup
     ret     c
     ex      de, hl
     jp      ovl_enter
@@ -363,6 +905,19 @@ ovl_return:
     xor a
     ld (_overlay_exec_active), a
     ret
+
+; A = in-range entry id, DE = validated address, carry set on a bad pointer.
+ovl_entry_lookup:
+    ld e, a
+    ld d, 0
+    sla e
+    rl d
+    ld hl, _ring_buffer + 2
+    add hl, de
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    jp ovl_entry_in_loaded
 ENDIF
 
 ; DE = candidate entry address. Carry set means outside the loaded body.
@@ -412,12 +967,8 @@ ENDIF
 ; Same ABI as overlay_call. Classic enables IM1 during the ABOUT tick;
 ; Spectranext remains DI and lets frame_wait() page out for the interrupt.
 PUBLIC _overlay_call_timed
+IFNDEF SPECTALK_SPECTRANEXT
 _overlay_call_timed:
-IFDEF SPECTALK_SPECTRANEXT
-    ; Page B covers the IM1 vector while an overlay runs. Target overlays stay
-    ; DI and use frame_wait(), which briefly pages the cartridge out safely.
-    jp      _overlay_call
-ELSE
     push    iy
     ld      iy, 0x5C3A        ; ROM ISR expects IY = system variables
     ei
@@ -434,22 +985,26 @@ ovl_spxn_call:
     ld (spxn_call_scratch), a
     ld a, (_spxn_page_ready)
     or a
-    ret z
-    di
-    call SPXN_PAGEIN
-    ld a, (_spxn_overlay_page)
-    call SPXN_SET_PAGE_B
-    ld a, 1
-    ld (_spxn_rom_held), a
-
+    jr z, ovl_spxn_call_fail
+    ld hl, (ovl_loaded_len)
+    ld a, h
+    or l
+    jr z, ovl_spxn_call_fail
+    ld de, MM_SPXN_PAGE_SIZE
+    or a
+    sbc hl, de
+    jr c, ovl_spxn_call_length_ok
+    jr nz, ovl_spxn_call_fail
+ovl_spxn_call_length_ok:
+    call ovl_spxn_pagein
     ld a, (spxn_call_scratch)
     ld hl, OVL_CODE_BASE
     cp (hl)
     jr nc, ovl_spxn_call_bad
-    add a, a
-    jr c, ovl_spxn_call_bad
     ld e, a
     ld d, 0
+    sla e
+    rl d
     ld hl, OVL_CODE_BASE + 2
     add hl, de
     ld e, (hl)
@@ -464,6 +1019,12 @@ ovl_spxn_call:
 
 ovl_spxn_call_bad:
     call ovl_spxn_pageout
+ovl_spxn_call_fail:
+    ld a, (_overlay_mode)
+    cp 2
+    ret z
+    xor a
+    ld (_overlay_slot), a
     ret
 
 ovl_spxn_return:
@@ -472,18 +1033,21 @@ ovl_spxn_return:
     ld hl, (spxn_call_scratch)
     ret
 
+ovl_spxn_pagein:
+    di
+    call SPXN_PAGEIN
+    ld a, (_spxn_overlay_page)
+    call SPXN_SET_PAGE_B
+    ld a, 1
+    ld (_spxn_rom_held), a
+    ret
+
 ovl_spxn_pageout:
     di
     xor a
     ld (_spxn_rom_held), a
     call SPXN_PAGEOUT
     ret
-ENDIF
-
-IFNDEF SPECTALK_SPECTRANEXT
-ovl_filename:
-    DEFM "SPECTALK.OVL"
-    DEFB 0
 ENDIF
 
 ovl_err_msg:

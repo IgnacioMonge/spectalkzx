@@ -1,18 +1,19 @@
 ;; Read-only SPECTALK.DAT stream embedded in NEX physical pages 24..27.
 
+INCLUDE "../include/memory_map.inc"
 SECTION code_user
 
 PUBLIC _dat_open
 PUBLIC _dat_fread
 PUBLIC _dat_fseek_set
+PUBLIC next_dat_copy            ; cat_fetch (50_main_output.asm)
 
 EXTERN _esx_buf
 EXTERN _esx_count
 EXTERN _esx_result
+EXTERN nextreg_read
 
 NEXTREG_SELECT        EQU 0x243B
-NEXTREG_MMU0          EQU 0x50
-NEXT_DAT_FIRST_PAGE   EQU 24
 
 SECTION bss_user
 
@@ -28,7 +29,7 @@ _dat_open:
     ld hl, 0
     ld (next_dat_position), hl
     call next_dat_window_begin
-    ld a, NEXT_DAT_FIRST_PAGE
+    ld a, MM_NEXT_DAT_PAGE
     call next_dat_map
     ld hl, (0x0000)
     ld de, 32767
@@ -64,16 +65,12 @@ _dat_fread:
     ld hl, 0
     ld (_esx_result), hl
 
-    ld hl, (next_dat_position)
-    ld de, (next_dat_size)
-    or a
-    sbc hl, de
-    jr nc, next_dat_read_zero
-
     ld hl, (next_dat_size)
     ld de, (next_dat_position)
     or a
     sbc hl, de
+    jr c, next_dat_read_zero
+    jr z, next_dat_read_zero
     ld bc, (_esx_count)
     push hl
     or a
@@ -103,6 +100,13 @@ next_dat_read_zero:
     ld bc, 0
     ret
 
+next_dat_window_begin:
+    di
+    ld a, MM_NEXT_MMU0_REG
+    call nextreg_read
+    ld (next_dat_saved_mmu), a
+    ret
+
 ;; HL=physical stream offset, DE=destination, BC=count.
 next_dat_copy:
     ld a, b
@@ -117,7 +121,7 @@ next_dat_copy:
     rlca
     rlca
     and 3
-    add a, NEXT_DAT_FIRST_PAGE
+    add a, MM_NEXT_DAT_PAGE
     ld (next_dat_page), a
     call next_dat_map
 
@@ -137,22 +141,9 @@ next_dat_copy_loop:
     ld h, 0x00
     jr next_dat_copy_loop
 next_dat_copy_done:
-    jp next_dat_window_end
-
-next_dat_window_begin:
-    di
-    ld bc, NEXTREG_SELECT
-    ld a, NEXTREG_MMU0
-    out (c), a
-    inc b
-    in a, (c)
-    ld (next_dat_saved_mmu), a
-    ret
-
 next_dat_window_end:
     ld a, (next_dat_saved_mmu)
-    jp next_dat_map
 
 next_dat_map:
-    DEFB 0xED, 0x92, NEXTREG_MMU0
+    DEFB 0xED, 0x92, MM_NEXT_MMU0_REG
     ret

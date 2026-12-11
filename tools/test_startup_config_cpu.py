@@ -166,86 +166,31 @@ def main():
     memory = bytearray(65536)
     memory[origin:origin + len(resident)] = resident
     cpu = "z80n" if "_next_uart_status" in symbols else "z80"
-    spectranext = "_spxn_overlay_page" in symbols
-    if spectranext:
-        atlas = (args.image.parent / "SPECTALK.OVL").read_bytes()
-        pair = 8 + 4 * 4
-        offset = int.from_bytes(atlas[pair:pair + 2], "little")
-        size = int.from_bytes(atlas[pair + 2:pair + 4], "little")
-        memory[0x2000:0x2000 + size] = atlas[offset:offset + size]
-        config_entry = int.from_bytes(memory[0x200A:0x200C], "little")
-        for name, address in (("_esx_fopen", 0x4300), ("_esx_fread", 0x4340),
-                              ("_esx_fclose", 0x4380), ("_overlay_rx_release", 0x4380)):
-            memory[symbols[name]:symbols[name] + 3] = b"\xc3" + address.to_bytes(2, "little")
-
+    from test_autologin_cpu import load_config_fixture
     with tempfile.TemporaryDirectory(prefix="startup-config-cpu-") as temporary:
         directory = Path(temporary)
-        if "_overlay_exec_active" in symbols:  # Classic startup, before main/I/O.
+        if "_overlay_exec_active" in symbols:
             dirty = bytearray([0xA5]) * 65536
             dirty[origin:origin + len(resident)] = resident
             result = run(dirty, origin, symbols["_main"], directory, cpu)
             for name in ("_uart_tx_failed", "_overlay_exec_active"):
-                assert result[symbols[name]] == 0, (name, result[symbols[name]])
-            assert result[0xF500] == 0xA5, "startup overwrote the RX ring"
-            print("Classic startup: dirty UART/overlay state cleared; ring preserved")
+                assert result[symbols[name]] == 0
+            assert result[0xF500] == 0xA5
+            print("Classic startup clears dirty state and preserves RX ring")
 
-        apply = (f"call {config_entry}" if spectranext else
-                 f"ld hl,$5020\npush hl\nld hl,$5000\npush hl\ncall {symbols['_cfg_apply']}")
-        apply = apply.replace("\n", "\n    ")
-        driver = f"""    org $4000
-    di
-    ld sp,$FF58
-    ld ix,$1234
-    ld iy,$5678
-    {apply}
-    ld ($4100),sp
-    ld ($4102),ix
-    ld ($4104),iy
-    jp 0
-"""
-        if spectranext:
-            driver += f"""
-    defs $4300-$,0
-    ld a,1
-    ld ({symbols['_esx_handle']}),a
-    ret
-    defs $4340-$,0
-    ld hl,$5000
-    ld de,({symbols['_esx_buf']})
-    ld bc,($5040)
-    ldir
-    ld hl,($5040)
-    ld ({symbols['_esx_result']}),hl
-    ret
-    defs $4380-$,0
-    ret
-"""
-        assembly, binary = directory / "probe.asm", directory / "probe.bin"
-        assembly.write_text(driver)
-        subprocess.run(["sjasmplus", "--nologo", "--dirbol",
-                        "--raw=" + str(binary), str(assembly)],
-                       check=True, capture_output=True, timeout=30)
-        code = binary.read_bytes()
-        memory[0x4000:0x4000 + len(code)] = code
         cases = (
-            ("theme", "_current_theme", 3, 1, 3, 3),
+            ("theme", "_current_theme", 3, 1, 4, 3),
             ("autoaway", "_autoaway_minutes", 10, 0, 60, 10),
             ("timestamps", "_show_timestamps", 2, 0, 2, 1),
         )
-        values = (0, 1, 2, 3, 4, 60, 61, 255, 256, 257, 258, 316, 65535,
+        values = (0, 1, 2, 3, 4, 5, 60, 61, 255, 256, 257, 258, 260, 316, 65535,
                   65536, 65537, 65538, 65596, 131072, 99999999999999999999)
         for key, symbol, initial, low, high, fallback in cases:
             for value in values:
                 sample = bytearray(memory)
                 sample[symbols[symbol]] = initial
-                if spectranext:
-                    config = f"{key}={value}\n".encode()
-                    sample[0x5000:0x5000 + len(config)] = config
-                    sample[0x5040:0x5042] = len(config).to_bytes(2, "little")
-                    sample[symbols["_has_esxdos"]] = 1
-                for address, text in (() if spectranext else ((0x5000, key), (0x5020, str(value)))):
-                    sample[address:address + len(text) + 1] = text.encode() + b"\0"
-                result = run(sample, 0x4000, 0, directory, cpu)
+                result = load_config_fixture(symbols, sample, args.image.parent,
+                                             directory, cpu, f"{key}={value}\n")
                 expected = value if low <= value <= high else fallback
                 assert result[symbols[symbol]] == expected, (key, value, result[symbols[symbol]])
                 assert result[0x4100:0x4106] == bytes.fromhex("58ff34127856"), "SP/IX/IY changed"

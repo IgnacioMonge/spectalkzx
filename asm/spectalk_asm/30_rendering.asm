@@ -36,33 +36,93 @@ _compute_attr_base:
 ; Renderers draw one explicit blank top scanline, 6 glyph scanlines, then one
 ; explicit blank bottom scanline.
 ; Data loaded from SPECTALK.DAT at startup:
-; [10 reserved zero bytes][288 packed glyph bytes][75 theme_raw] = 373 bytes.
+; [309 packed glyph bytes][100 theme_raw][148 dictionary bytes] = 557 bytes.
 SECTION bss_user
 ; Not CRT-zeroed: this block is populated from SPECTALK.DAT before first use.
 PUBLIC _font_lut
+PUBLIC _font64_packed
+PUBLIC _font_data_end
 _font_lut:
 font_lut:
-    defs 10               ; reserved (former LUT); keeps DAT offsets stable
+_font64_packed:
 font64_packed:
-    defs 288              ; 96 chars * 3 bytes, high nibble = upper row
+    defs 309              ; 103 chars (32..134) * 3 bytes, high nibble = upper row
+_font_data_end:
 PUBLIC _theme_raw
 _theme_raw:
-    defs 75
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+PUBLIC _theme_attrs
+defc _theme_attrs = _theme_raw
+ENDIF
+ENDIF
+    defs 100
 PUBLIC _bpe_dict
 _bpe_dict:
 bpe_dict:
-    defs 222
+    defs 148
+PUBLIC _bpe_dict_end
+_bpe_dict_end:
 
 SECTION code_user
 
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+; The unused byte at offset 20 tags each Classic DAT record with its ID.
+; Swap the requested record into slot zero. A mismatched tag cannot walk
+; past the four records or publish an ID different from the live palette.
+PUBLIC _select_theme_record
+_select_theme_record:
+    ld hl,_current_theme
+    ld a,(hl)
+    dec a
+    cp 4
+    jr c,theme_id_valid
+    xor a
+    ld (hl),1
+theme_id_valid:
+    or $40
+    ld hl,_theme_raw + 20
+    cp (hl)
+    ret z
+    ld de,25
+    ld b,3
+theme_find_tag:
+    add hl,de
+    cp (hl)
+    jr z,theme_found
+    djnz theme_find_tag
+    ld a,(_theme_raw + 20)
+    and 3
+    inc a
+    ld (_current_theme),a
+    ret
+theme_found:
+    ld de,-20
+    add hl,de
+    ld de,_theme_raw
+    ld b,25
+theme_slot_byte:
+    ld a,(de)
+    ld c,(hl)
+    ld (hl),a
+    ld a,c
+    ld (de),a
+    inc hl
+    inc de
+    djnz theme_slot_byte
+    ret
+ENDIF
+ENDIF
+
 ; Validate the loaded 74-entry BPE dictionary before any display expansion.
-; Each triple is [left,right,0]; operands are literals or earlier tokens.
+; Each pair is [left,right]; operands are nonzero literals or earlier tokens.
 ; Returns L=1 if valid, L=0 otherwise. Preserves IX/IY.
 PUBLIC _bpe_validate
 _bpe_validate:
     ld hl, bpe_dict
     ld b, 74
-    ld c, 0x80
+    ld c, 0x87              ; first token: 0x80..0x86 are glyph codes
 bv_entry:
     ld a, (hl)
     or a
@@ -76,10 +136,6 @@ bv_entry:
     cp c
     jr nc, bv_bad
     inc hl
-    ld a, (hl)
-    inc hl
-    or a
-    jr nz, bv_bad
     inc c
     djnz bv_entry
     ld l, 1
@@ -90,29 +146,20 @@ bv_bad:
 
 ; =============================================================================
 ; GLYPH DECOMPRESSOR
-; Input: A = char (ASCII 32-127); unpack_glyph_de also takes DE = destination.
-; Output: HL = destination (glyph_buffer for unpack_glyph), containing 6 rows
+; Input: A = char (32-134; 127..134 are Spanish glyphs).
+; Output: HL = glyph_buffer, containing 6 rows
 ;         with each 4px pattern copied into both nibbles.
 ; Preserves: BC, IX, IY.
 ; Destroys: AF, DE, HL.
 ; =============================================================================
 blank_glyph:
-    defb 0, 0, 0, 0, 0, 0, 0
+    defb 0, 0, 0
 
 unpack_glyph:
     ld de, glyph_buffer
-unpack_glyph_de:
     push bc
     push de
-    ; Source offset: char * 3 from a base biased by 32 chars.
-    ld l, a
-    ld h, 0
-    ld c, l
-    ld b, h
-    add hl, hl          ; *2
-    add hl, bc          ; *3
-    ld bc, font64_packed - 96
-    add hl, bc          ; HL = packed glyph source
+    call packed_glyph_addr
     ld b, 3
 
 ug_unpack_loop:
@@ -138,6 +185,18 @@ ug_unpack_loop:
 
     pop hl
     pop bc
+    ret
+
+; A=32..134, HL=three packed row pairs. Clobbers BC, preserves DE/IX/IY.
+packed_glyph_addr:
+    ld l, a
+    ld h, 0
+    ld c, l
+    ld b, h
+    add hl, hl
+    add hl, bc
+    ld bc, font64_packed - 96
+    add hl, bc
     ret
 
 ; =============================================================================
@@ -220,14 +279,13 @@ _clear_zone:
     ; Si lines == 0, salir. inc/dec preserva B y refleja Z sin tocar A.
     inc b
     dec b
-    jr z, cz_done
+    ret z
 
 cz_loop:
     call cli_internal
     inc a
     djnz cz_loop
 
-cz_done:
     ret
 
 ; =============================================================================
@@ -235,10 +293,12 @@ cz_done:
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; Cache helper: devuelve base de fila screen usando cache y refresca attr en miss.
-; Input: (none, usa _g_ps64_y y cache_row_y)
-; Output: HL = base addr
-; Destroys: AF, DE (solo si cache miss)
+; Cache helper: screen cell of the cursor, through the row cache (a miss
+; refreshes the cached screen and attribute row bases).
+; Input: _g_ps64_y, _g_ps64_col
+; Output: HL = screen address of the cell (scanline 0), B = col (parity)
+; Destroys: AF. Preserves DE (the glyph pointer of _print_str64_char).
+; _main_clear_indent6 jumps here only to warm the cache and ignores HL and B.
 ; -----------------------------------------------------------------------------
 p64_get_scr_base:
     ld a, (_g_ps64_y)
@@ -246,7 +306,20 @@ p64_get_scr_base:
     cp (hl)
     jr nz, p64_scr_miss
     ld hl, (cache_scr_base)
+    ; fall through: one CALL/RET pair less per character than two helpers
+
+; Shared: HL += col/2, and B = col (for parity test by caller).
+; Caller draw_big_char ignores B post-call (dbc_render_top/bot reload `ld b, 3`).
+; Caller _print_str64_char needs B = col for `bit 0, b`.
+dbc_add_col:
+    ld a, (_g_ps64_col)
+    ld b, a
+    srl a
+    ; screen row base L is a multiple of 32; col/2 0..31 never carries into H
+    add a, l
+    ld l, a
     ret
+
 p64_scr_miss:
     ld (hl), a             ; A = g_ps64_y, HL = &cache_row_y
     ld b, a
@@ -254,10 +327,12 @@ p64_scr_miss:
     ld (cache_scr_base), hl
     ld a, b
     push hl                ; Guardar screen base
+    push de                ; _compute_attr_base clobbers DE
     call _compute_attr_base
     ld (cache_atr_base), hl
+    pop de
     pop hl                 ; Devolver screen base
-    ret
+    jr dbc_add_col
 
 ; -----------------------------------------------------------------------------
 ; void print_str64_char(uint8_t ch) __z88dk_fastcall
@@ -271,19 +346,22 @@ _print_str64_char:
     ld a, l
     cp 33
     jr c, p64_space_path
-    cp 128
+    cp 135
     jr nc, p64_space_path
 
 p64_not_space:
-    ; Descomprimir/ubicar glifo.
-    call unpack_glyph       ; Input: A = char, Output: HL = glyph rows
-    push hl                 ; Guardar puntero fuente descomprimida
+    ; DE = glifo empaquetado (3 bytes = 6 scanlines): font64_packed + (ch-32)*3,
+    ; inline: packed_glyph_addr plus a stack round trip cost 52 T more.
+    ld e, a
+    ld d, 0
+    ld hl, font64_packed - 96
+    add hl, de
+    add hl, de
+    add hl, de
+    ex de, hl
 
-    ; Obtener screen base (cache o lookup)
-    call p64_get_scr_base   ; HL = screen row base
-    call dbc_add_col        ; HL += col/2, B = col (para paridad)
-
-    pop de                  ; DE = puntero fuente
+    ; Celda de pantalla (cache o lookup); DE survives, also on a cache miss
+    call p64_get_scr_base   ; HL = screen cell, B = col (para paridad)
 
     ; Decidir lado izquierdo o derecho
     bit 0, b
@@ -295,14 +373,22 @@ p64_not_space:
     ld (hl), a
     inc h
 
-    ld b, 6
+    ld b, 3
 p64_left_loop:
     ld a, (de)
-    and 0xF0                ; Tomar nibble izquierdo de fuente
-    ld c, a
-    ld a, (hl)
-    and 0x0F                ; Conservar nibble derecho de pantalla
-    or c
+    xor (hl)
+    and 0xF0                ; Tomar nibble superior de fuente (U_g:0)
+    xor (hl)                ; Combinar con nibble derecho de pantalla
+    ld (hl), a
+    inc h
+    ld a, (de)
+    rlca
+    rlca
+    rlca
+    rlca
+    xor (hl)
+    and 0xF0                ; Tomar nibble inferior de fuente (L_g:0)
+    xor (hl)
     ld (hl), a
     inc de
     inc h
@@ -319,14 +405,22 @@ p64_right:
     ld (hl), a
     inc h
 
-    ld b, 6
+    ld b, 3
 p64_right_loop:
     ld a, (de)
-    and 0x0F                ; Tomar nibble derecho de fuente
-    ld c, a
-    ld a, (hl)
-    and 0xF0                ; Conservar nibble izquierdo de pantalla
-    or c
+    rrca
+    rrca
+    rrca
+    rrca
+    xor (hl)
+    and 0x0F                ; Tomar nibble superior de fuente (0:U_g)
+    xor (hl)                ; Combinar con nibble izquierdo de pantalla
+    ld (hl), a
+    inc h
+    ld a, (de)
+    xor (hl)
+    and 0x0F                ; Tomar nibble inferior de fuente (0:L_g)
+    xor (hl)
     ld (hl), a
     inc de
     inc h
@@ -336,13 +430,11 @@ p64_right_loop:
     ld (hl), a
 
 p64_set_attr:
-    ; cache_atr_base queda v?lida tras p64_get_scr_base
-    ld hl, (cache_atr_base)
-
-    ld a, (_g_ps64_col)
-    srl a
-    add a, l
-    ld l, a
+    ; cache_atr_base is valid after p64_get_scr_base. Both paths arrive with L
+    ; still the cell's low byte (they only did INC H), which the screen and
+    ; attribute cells share: (row & 7) * 32 + col / 2.
+    ld a, (cache_atr_base + 1)
+    ld h, a
 
     ; Escribir atributo solo si cambia (evita store redundante)
     ld a, (_g_ps64_attr)
@@ -352,9 +444,8 @@ p64_set_attr:
     ret
 
 p64_space_path:
-    ; Obtener screen base (cache o lookup)
-    call p64_get_scr_base   ; HL = screen row base
-    call dbc_add_col        ; HL += col/2, B = col (para paridad)
+    ; Celda de pantalla (cache o lookup)
+    call p64_get_scr_base   ; HL = screen cell, B = col (para paridad)
 
     ; Space clear (8 scanlines): C = nibble preserve mask
     ; Even col (bit0=0) -> AND 0x0F ; odd col (bit0=1) -> AND 0xF0
@@ -405,7 +496,7 @@ dbc_valid:
     call _compute_attr_base
     call dbc_add_col
     ld a, (_g_ps64_attr)
-    or 0x40
+    call banner_top_attr
     ld (hl), a
     and 0xBF
     ld de, 32
@@ -413,30 +504,75 @@ dbc_valid:
     ld (hl), a
     ret
 
-; Shared: HL += col/2, and B = col (for parity test by caller).
-; Caller draw_big_char ignores B post-call (dbc_render_top/bot reload `ld b, 3`).
-; Caller _print_str64_char needs B = col for `bit 0, b`.
-dbc_add_col:
-    ld a, (_g_ps64_col)
+; Alto keeps both halves at normal brightness; other themes retain the gradient.
+banner_top_attr:
+    push bc
     ld b, a
-    srl a
-    ; screen row base L is a multiple of 32; col/2 0..31 never carries into H
-    add a, l
-    ld l, a
+    ld a, (_current_theme)
+    cp 4
+    ld a, b
+    pop bc
+    jr z, bta_alto
+    or 0x40
     ret
+bta_alto:
+    and 0xBF
+    ret
+
+; Six open stripes and an inset square, confined to the existing 16px banner.
+PUBLIC _draw_alto_stripes
+_draw_alto_stripes:
+    ld hl, 0x4200          ; y=2
+    ld b, 11              ; y=2..12
+alto_scanline:
+    push bc
+    push hl
+    bit 0, h
+    jr nz, alto_vertical
+    ex de, hl
+    ld hl, alto_stripe
+    ld bc, 32
+    ldir
+    jr alto_next
+alto_vertical:
+    ld (hl), 0x04         ; x=5
+    inc l
+    ld (hl), 0x01         ; x=15
+alto_next:
+    pop hl
+    pop bc
+    inc h
+    ld a, h
+    cp 0x48
+    jr nz, alto_row_ready
+    ld h, 0x40
+    ld l, 32              ; y=8
+alto_row_ready:
+    djnz alto_scanline
+    ld hl, 0xFFE7         ; square top/bottom, x=5..15
+    ld (0x4200), hl
+    ld (0x4420), hl
+    ld hl, 0x4040         ; erase the previous theme's separator at y=16
+    xor a
+    jp fast_fill_32
+; shortcut: this gap fits a 16-character title; resize it if VERSION grows.
+alto_stripe:
+    defb 0xE4,0x01,0x3F,0xFF,0xFF,0xFF,0xFF,0xFF
+    defb 0xFF,0xFF,0xFF,0xE0,0,0,0,0
+    defb 0,0,0,0,0x07,0xFF,0xFF,0xFF
+    defb 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
 
 dbc_left_core:
     ld a, (de)
+    xor (hl)
     and 0xF0
-    ld c, a
-    ld a, (hl)
-    and 0x0F
-    or c
+    xor (hl)
     ld (hl), a
     inc h
-    ld a, (hl)
-    and 0x0F
-    or c
+    ld a, (de)
+    xor (hl)
+    and 0xF0
+    xor (hl)
     ld (hl), a
     inc h
     inc de
@@ -445,16 +581,15 @@ dbc_left_core:
 
 dbc_right_core:
     ld a, (de)
+    xor (hl)
     and 0x0F
-    ld c, a
-    ld a, (hl)
-    and 0xF0
-    or c
+    xor (hl)
     ld (hl), a
     inc h
-    ld a, (hl)
-    and 0xF0
-    or c
+    ld a, (de)
+    xor (hl)
+    and 0x0F
+    xor (hl)
     ld (hl), a
     inc h
     inc de
@@ -515,7 +650,7 @@ ikkle_packed:
     DEFB 0x48,0x84,0x84,0x48,0x08,0x00,0x04,0xE4,0x00,0x0C,0x00,0xC0,0x00,0x08,0x24,0x48
     DEFB 0xEA,0xAE,0xC4,0x4E,0xE2,0x4E,0xE6,0x2E,0x8A,0xE2,0xEC,0x2C,0xEC,0xAE,0xE2,0x48
     DEFB 0xEE,0xAE,0xEA,0x6E,0x08,0x08,0x04,0x0C,0x06,0x86,0x0C,0x0C,0x0C,0x2C,0xE6,0x04
-    DEFB 0xF9,0xF0,0xEA,0xEA,0xEE,0xAE,0xC8,0x8C,0xCA,0xAE,0xEC,0x8E,0xE8,0xC8,0xE8,0xAE
+    DEFB 0x4E,0x4A,0xEA,0xEA,0xEE,0xAE,0xC8,0x8C,0xCA,0xAE,0xEC,0x8E,0xE8,0xC8,0xE8,0xAE
     DEFB 0xAE,0xAA,0x44,0x44,0x44,0x4C,0xAC,0xAA,0x88,0x8C,0xAE,0xEA,0xCA,0xAA,0xEA,0xAE
     DEFB 0xEA,0xE8,0xEA,0xE2,0xEA,0xCA,0xEC,0x2E,0xE4,0x44,0xAA,0xAE,0xAA,0xA4,0xAA,0xEE
     DEFB 0xA4,0x4A,0xAE,0x44,0xE6,0x8E,0xC8,0x8C,0x84,0x42,0xC4,0x4C,0x4A,0x00,0x00,0x0C
@@ -557,8 +692,35 @@ nc_save_sp:
     ld sp, 0x0000
     ld hl, NOTIF_ATTR
     ld a, (_theme_attrs + TA_MAIN_BG)
-    ld bc, 32
-    jp _fast_fill_attr
+    jp fast_fill_32
+
+; void notif_center(const char *str, uint8_t attr), caller cleans the arguments.
+PUBLIC _notif_center
+_notif_center:
+    ld hl,2
+    add hl,sp
+    ld e,(hl)
+    inc hl
+    ld d,(hl)                   ; DE = original text
+    inc hl
+    ld a,(hl)
+    push af
+    inc sp                      ; attr
+    push de                     ; text
+    ex de,hl
+    call _st_strlen
+    ld a,64
+    sub l
+    jr nc,nd_center_width
+    xor a                       ; left-align text wider than the bar
+nd_center_width:
+    srl a
+    push af
+    inc sp                      ; first column
+    call _notif_draw
+    pop af
+    pop af                      ; packed column, text and attr (4 bytes)
+    ret
 
 ; void notif_draw(uint8_t start_col, const char *str, uint8_t attr)
 ; Stack: [IX+4]=start_col, [IX+5,6]=str, [IX+7]=attr
@@ -589,27 +751,8 @@ nd_char_loop:
     ld b, a                     ; B = phys_x
 
     ld a, (hl)
-
-    cp 33
-    jr c, nd_set_attr_space     ; space
-    cp 128
-    jr nc, nd_set_attr_space
-    cp 96
-    jr c, nd_no_fold
-    sub 32                      ; lowercase -> uppercase
-nd_no_fold:
-
-    sub 32
-    add a, a
-    ld e, a
-    ld d, 0
-    push hl
-    ld hl, ikkle_packed
-    add hl, de
-    ld d, (hl)                  ; D = packed byte 0
-    inc hl
-    ld e, (hl)                  ; E = packed byte 1
-    pop hl
+    call ikkle_glyph_de
+    jr c, nd_set_attr_space     ; space / non-printable
 
     ld l, b
     set 7, l
@@ -620,7 +763,6 @@ nd_no_fold:
 nd_set_attr_space:
     ld l, b
     set 7, l
-nd_set_attr_drawn:
     ld h, 0x5A
     ld a, (ix+7)
     ld (hl), a
@@ -633,6 +775,43 @@ nd_skip:
 
 nd_done:
     pop ix
+    ret
+
+nd_spanish_fold:
+    defb 'N','N','A','E','I','O','U','?'   ; codes 127..134: n~ N~ a' e' i' o' u' inverted ?
+
+; Input: A = char.
+; Output: CF = 1 if blank/non-printable (< 33 or >= 135),
+;         CF = 0 and DE = packed Ikkle glyph (D = top pair, E = bottom pair).
+; Preserves: BC, IX, IY.
+ikkle_glyph_de:
+    cp 33
+    ret c
+    cp 135
+    ccf
+    ret c
+    cp 127
+    jr c, ig_ascii
+    ld e, a
+    ld d, 0
+    ld hl, nd_spanish_fold - 127
+    add hl, de
+    ld a, (hl)                  ; Ikkle has no accents: plain capital
+ig_ascii:
+    cp 96
+    jr c, ig_lookup
+    sub 32                      ; lowercase -> uppercase
+ig_lookup:
+    sub 32
+    add a, a
+    ld e, a
+    ld d, 0
+    ld hl, ikkle_packed
+    add hl, de
+    ld d, (hl)                  ; D = packed byte 0
+    inc hl
+    ld e, (hl)                  ; E = packed byte 1
+    or a
     ret
 
 ; void ikkle_draw(uint8_t y, uint8_t start_col, const char *str, uint8_t attr)
@@ -661,25 +840,8 @@ id_char_loop:
     ld b, a                     ; B = physical x byte
 
     ld a, (hl)
-    cp 33
+    call ikkle_glyph_de
     jr c, id_set_attr_space
-    cp 128
-    jr nc, id_set_attr_space
-    cp 96
-    jr c, id_no_fold
-    sub 32                      ; lowercase -> uppercase
-id_no_fold:
-    sub 32
-    add a, a
-    ld e, a
-    ld d, 0
-    push hl
-    ld hl, ikkle_packed
-    add hl, de
-    ld d, (hl)
-    inc hl
-    ld e, (hl)
-    pop hl
 
     ld a, (ix+4)
     call _compute_screen_base
@@ -692,7 +854,6 @@ id_no_fold:
     call ikkle_blit_de_hl
 
 id_set_attr_space:
-id_set_attr_drawn:
     ld a, (ix+4)
     call _compute_attr_base
     ld a, b
@@ -715,48 +876,35 @@ id_done:
 ikkle_blit_de_hl:
     bit 0, c
     jr nz, ib_odd_col
-
+    call ib_even_pair
+    ld d, e
+ib_even_pair:
     ld a, d
     and 0xF0
     ld (hl), a
+    inc h
     ld a, d
     and 0x0F
     rlca \ rlca \ rlca \ rlca
-    inc h
     ld (hl), a
-    ld a, e
-    and 0xF0
     inc h
-    ld (hl), a
-    ld a, e
-    and 0x0F
-    rlca \ rlca \ rlca \ rlca
-    inc h
-    ld (hl), a
     ret
 
 ib_odd_col:
+    call ib_odd_pair
+    ld d, e
+ib_odd_pair:
     ld a, d
     rrca \ rrca \ rrca \ rrca
     and 0x0F
     or (hl)
     ld (hl), a
+    inc h
     ld a, d
     and 0x0F
-    inc h
     or (hl)
     ld (hl), a
-    ld a, e
-    rrca \ rrca \ rrca \ rrca
-    and 0x0F
     inc h
-    or (hl)
-    ld (hl), a
-    ld a, e
-    and 0x0F
-    inc h
-    or (hl)
-    ld (hl), a
     ret
 
 ; -----------------------------------------------------------------------------
@@ -836,23 +984,17 @@ pci_char_addr:
 ; -----------------------------------------------------------------------------
 ; Uses IYL as pair counter after saving IY; safe only under the mainline DI
 ; contract, not inside overlay_call_timed()'s EI window.
-_print_line64_fast:
-    call ___sdcc_enter_ix
+; Register entry: A = y, DE = string pointer, C = attr.
+plf_regs:
+    push ix
     push iy
 
-    ; --- Calcular screen_row_base[y] una sola vez ---
-    ld a, (ix+4)           ; y
-    call _compute_screen_base
-
-    ; Guardar attr y string pointer
-    ld a, (ix+7)
-    ld (plf_attr_val), a   ; attr para despu?s
-    ld e, (ix+5)
-    ld d, (ix+6)           ; DE = string pointer
-
-    ; Tambi?n guardar y para attr fill al final
-    ld a, (ix+4)
     ld (plf_y_val), a
+    ld l, a
+    ld a, c
+    ld (plf_attr_val), a   ; attr for fill
+    ld a, l
+    call _compute_screen_base
 
     ; Check start offset (set by caller for wrap_indent support).
     ; Unificado: si start=0, add a,l es no-op y sub c deja B=32.
@@ -889,7 +1031,7 @@ plf_pair_loop:
     jr z, plf_blank_pair   ; left NUL: right is also padding, DE unchanged
     cp 33
     jr c, plf_left_blank
-    cp 128
+    cp 135
     jr c, plf_left_normal
 plf_left_blank:
     inc hl                 ; left consumed
@@ -898,7 +1040,7 @@ plf_left_blank:
     jr z, plf_blank_pair_set_de
     cp 33
     jr c, plf_right_blank
-    cp 128
+    cp 135
     jr c, plf_left_blank_right_normal
 plf_right_blank:
     inc hl                 ; right consumed
@@ -918,21 +1060,17 @@ plf_blank_loop:
 plf_left_blank_right_normal:
     inc hl                 ; right consumed; A still holds right char
     push hl                ; string pointer above saved screen addr
-    call unpack_glyph
-    ex de, hl              ; DE = right glyph
-    ld ix, blank_glyph
-    jr plf_write_pair
+    call packed_glyph_addr ; HL = packed right glyph
+    ld de, blank_glyph     ; DE = packed left glyph
+    jr plf_right_in_hl
 
 plf_left_normal:
     ; A = left char (33..127), HL = string pointer from the lookahead pass.
-    ; Expand the left glyph straight into plf_left_buf, leaving glyph_buffer
-    ; free for the right glyph without a copy.
     inc hl                 ; consume left char
     push hl                ; string pointer
-    ld de, plf_left_buf
-    call unpack_glyph_de   ; A still has char
+    call packed_glyph_addr
+    ex de, hl              ; DE = packed left glyph (the stacked pointer replaces DE)
     pop hl                 ; HL = string pointer; screen addr remains stacked
-    ld ix, plf_left_buf    ; unpack_glyph preserves IX
 
     ld a, (hl)
     or a
@@ -940,44 +1078,60 @@ plf_left_normal:
     inc hl                 ; Avanzar puntero
     cp 33
     jr c, plf_right_blank_left_direct ; control/space: blank, pointer consumed
-    cp 128
-    jr c, plf_right_ok     ; char 33-127: OK
+    cp 135
+    jr c, plf_right_ok     ; char 33-134: OK
 plf_right_blank_left_direct:
     push hl                ; string pointer above saved screen addr
-    ld de, blank_glyph
+    ld bc, blank_glyph
     jr plf_write_pair
 plf_right_ok:
     push hl                ; string pointer above saved screen addr
-    call unpack_glyph      ; A still has char
-    ex de, hl              ; DE = pointer to right glyph
+    call packed_glyph_addr ; A still has char; HL = pointer to packed right glyph
+plf_right_in_hl:
+    ld b, h
+    ld c, l                ; BC = packed right glyph (packed_glyph_addr keeps DE)
 
 plf_write_pair:
     ; --- Combinar y escribir 8 scanlines ---
     ; Keep vertical alignment identical to _print_str64_char():
     ; blank top scanline, 6 glyph rows, then blank bottom scanline.
-    pop bc                 ; BC = string pointer for next pair
-    pop hl                 ; HL = screen addr
-    push bc                ; save pointer while write loop uses BC
+    ; DE = packed left glyph [U_L : L_L], BC = packed right glyph [U_R : L_R].
+    pop hl
+    ex (sp), hl            ; HL = screen addr; the string pointer stays stacked
 
-    xor a
-    ld (hl), a             ; scanline 0 stays blank like per-char rendering
+    ld (hl), 0             ; scanline 0 stays blank like per-char rendering
     inc h
 
-    ld b, 6
-plf_write_loop:
-    ld a, (ix+0)           ; Glyph byte izquierdo completo
-    and 0xF0               ; Mask diferida (antes pre-masked en save loop)
-    ld c, a
-    ld a, (de)             ; Byte del char derecho
-    and 0x0F               ; Solo nibble bajo (lado derecho)
-    or c                   ; Combinar: left_high | right_low
-    ld (hl), a             ; Escribir byte completo a pantalla
-    inc ix
-    inc de
-    inc h                  ; Siguiente scanline
-    djnz plf_write_loop
-    xor a
-    ld (hl), a             ; scanline 7 bottom padding
+    ; RRD splits both row pairs at once: with (HL) = [U_R : L_R] and
+    ; A = [L_L : U_L], it leaves (HL) = [U_L : U_R] and A = [L_L : L_R].
+    ; The upper scanline holds the right glyph's pair for 41 T before RRD.
+    REPT 2
+        ld a, (bc)
+        ld (hl), a
+        ld a, (de)
+        rrca
+        rrca
+        rrca
+        rrca
+        rrd                ; Upper scanline [U_L : U_R]
+        inc h
+        ld (hl), a         ; Lower scanline [L_L : L_R]
+        inc h
+        inc bc
+        inc de
+    ENDR
+    ld a, (bc)
+    ld (hl), a
+    ld a, (de)
+    rrca
+    rrca
+    rrca
+    rrca
+    rrd
+    inc h
+    ld (hl), a
+    inc h
+    ld (hl), 0             ; scanline 7 bottom padding
     inc h                  ; Keep pair-advance contract: HL is base + 8 scanlines
 
     pop de                 ; DE = string pointer para siguiente iteraci?n
@@ -997,6 +1151,7 @@ plf_pair_advance:
     call _compute_attr_base   ; HL = attr base
     ld a, (_plf_start_byte)
     ld c, a
+    ld b, 0                ; a glyph pair leaves the right glyph pointer in BC
     add hl, bc             ; Skip indent attrs
     ld a, (plf_attr_val)
     ld (hl), a             ; Write first byte
@@ -1033,17 +1188,11 @@ plf_no_ldir:
 _print_status_left54_fast:
     ld a, 27
     ld (_plf_pair_count), a
-    ld c, h                     ; C = str_hi
-    ld h, l                     ; H = str_lo
-    ld l, 21                    ; INFO_LINE
+    ex de, hl                   ; DE = str
     ld a, (_theme_attrs + TA_STATUS)
-    ld b, a                     ; B = ATTR_STATUS
-    push bc                     ; [str_hi][attr]
-    push hl                     ; [y][str_lo]
-    call _print_line64_fast
-    pop bc
-    pop bc
-    ret
+    ld c, a                     ; C = ATTR_STATUS
+    ld a, 21                    ; INFO_LINE
+    jp plf_regs
 
 ; -----------------------------------------------------------------------------
 ; void redraw_input_asm(void)
@@ -1119,32 +1268,22 @@ ria_l2_ofs_ok:
 ; Helper: call print_line64_fast(y, hl, ATTR_INPUT)
 ; Input: A = y, HL = string ptr
 ria_call_plf:
-    ld c, h                     ; C = str_hi
-    ld h, l                     ; H = str_lo
-    ld l, a                     ; L = y
+    ex de, hl                   ; DE = str
+    ld b, a                     ; B = y
     ld a, (_theme_attrs + 6)    ; ATTR_INPUT
-    ld b, a                     ; B = attr
-    push bc                     ; [str_hi][attr]
-    push hl                     ; [y][str_lo]
-    call _print_line64_fast
-    pop bc
-    pop bc
-    ret
+    ld c, a                     ; C = attr
+    ld a, b                     ; A = y
+    jp plf_regs
 
 
 ; -----------------------------------------------------------------------------
-; void draw_indicator(uint8_t y, uint8_t phys_x, uint8_t attr)
-; Dibuja un c?rculo de estado 8x8
-; - away: medio c?rculo (prioridad)
-; - buffer_pressure: c?rculo vac?o
-; - normal: c?rculo s?lido
-; Stack: [IX+4]=y, [IX+5]=phys_x, [IX+6]=attr
-; TABLE-DRIVEN: saves ~20 bytes vs inline patterns
+; void draw_indicator(uint8_t attr) __z88dk_fastcall
+; Fixed 8x8 status cell: row 21, physical column 31. Attribute in L.
+; Connected states retain away, buffer-pressure and latency shapes.
 ; -----------------------------------------------------------------------------
 
 ; Indicator patterns: 8 bytes each (shared first/last with 0x00)
-; Overlapped indicator patterns: each reads 8 bytes from label.
-; Shared 0x00 bytes at row 0/7 boundaries collapse 5x8=40B into 35B (-5B).
+; Patterns share empty boundary rows; each selector reads exactly eight bytes.
 ind_pattern_solid:
     defb 0x00, 0x3C, 0x7E, 0x7E, 0x7E, 0x7E, 0x3C, 0x00
     defb 0x3C, 0x42, 0x42, 0x42, 0x42, 0x3C, 0x00
@@ -1155,12 +1294,37 @@ ind_pattern_empty   equ ind_pattern_solid + 7
 ind_pattern_away    equ ind_pattern_solid + 14
 ind_pattern_medium  equ ind_pattern_solid + 21
 ind_pattern_small   equ ind_pattern_solid + 27
+ind_pattern_alto_pressure equ ind_pattern_small + 7
+    defb 0x3C, 0x42, 0x5A, 0x5A, 0x42, 0x3C, 0x00
 
 ; Shared: select indicator pattern into DE based on connection state.
 ; Preload + early-return: DE se sobreescribe cuanto antes y cada check
 ; decide ret con el mismo A que usó `or a` (ld no afecta flags).
 ; Preserves: BC, HL, IX, IY
 ind_select_pattern:
+    ld a, (_current_theme)
+    cp 2                         ; THEME_TERMINAL
+    jr nz, ind_select_other_theme
+    ld a, (_connection_state)
+    cp 3                         ; STATE_IRC_READY
+    jr nc, ind_select_activity
+    ld de, ind_pattern_small
+    or a
+    ret z
+    ld de, ind_pattern_alto_pressure
+    ret
+ind_select_other_theme:
+    cp 4                         ; THEME_ALTO
+    jr nz, ind_select_activity
+    ld a, (_connection_state)
+    cp 2                         ; STATE_TCP_CONNECTED
+    jr nc, ind_select_activity
+    ld de, ind_pattern_empty
+    or a
+    ret z
+    ld de, ind_pattern_solid
+    ret
+ind_select_activity:
     ld de, ind_pattern_away
     ld a, (_irc_is_away)
     or a
@@ -1168,7 +1332,13 @@ ind_select_pattern:
     ld de, ind_pattern_empty
     ld a, (_buffer_pressure)
     or a
+    jr z, ind_select_latency
+    ld a, (_current_theme)
+    cp 4                         ; THEME_ALTO
     ret nz
+    ld de, ind_pattern_alto_pressure ; centre dot distinguishes pressure from offline
+    ret
+ind_select_latency:
     ld de, ind_pattern_solid
     ld a, (_ping_latency)
     or a
@@ -1180,21 +1350,15 @@ ind_select_pattern:
     ret
 
 _draw_indicator:
-    call ___sdcc_enter_ix
-
-    ld a, (ix+4)            ; y
-    push af
-    ld c, (ix+6)            ; attr
-
-    ; Calcular direcci?n screen
-    call _compute_screen_base
-
-    ; screen row base L is a multiple of 32; phys_x 0..31 never carries into H
-    ld a, (ix+5)            ; phys_x
-    add a, l
-    ld l, a                 ; HL = direcci?n exacta pixel
+    ld c, l
+    ld hl, 0x50BF          ; pixel cell x=248, y=168
     
     call ind_select_pattern     ; DE = pattern
+IFDEF SPECTALK_NEXT
+    ld a, (_next_ind_on)
+    or a
+    jr nz, next_ind_draw        ; Next theme sprite owns the cell
+ENDIF
 
 di_draw_pattern:
     ; DE = pattern, HL = screen address
@@ -1206,19 +1370,98 @@ di_pattern_loop:
     inc h                   ; Next scanline
     djnz di_pattern_loop
 
-    ; Atributos via lookup table
-    pop af
-    call _compute_attr_base ; HL = attr base
-
-    ; attr row base L is a multiple of 32; phys_x 0..31 never carries into H
-    ld a, (ix+5)            ; phys_x
-    add a, l
-    ld l, a
-
-    ld (hl), c              ; attr
-
-    pop ix
+    ld a, c
+    ld (0x5ABF), a
     ret
+
+IFDEF SPECTALK_NEXT
+; -----------------------------------------------------------------------------
+; Next theme (1) indicator: a shaded sprite over the blank status cell.
+; SPCTLK1 uploads 4-bit patterns 122..126 (tools/next_indicator.py SHAPES)
+; and sprite palette offsets 2/4/6, then sets _next_ind_on. ABOUT and
+; fatal_msg hide it; the classic cell is drawn while it is off.
+; -----------------------------------------------------------------------------
+PUBLIC _next_ind_on
+PUBLIC _next_ind_hide
+DEFC NEXT_IND_SPRITE = 127
+
+; In: DE = classic pattern, C = attribute, HL = 0x50BF.
+; Shape follows the pattern, hue the ink (palette offset = ink).
+next_ind_draw:
+    xor a
+    ld b, 8
+next_ind_clear:
+    ld (hl), a
+    inc h
+    djnz next_ind_clear
+    ld a, c
+    ld (0x5ABF), a
+    and 7
+    rlca
+    rlca
+    rlca
+    rlca
+    inc a                       ; palette offset = ink, X8 (x >= 256)
+    ld d, a
+    ld a, e
+    sub ind_pattern_solid & 0xFF ; pattern offset 0..40
+    ld hl, next_ind_shapes
+    ld b, 4
+next_ind_find:
+    cp (hl)
+    inc hl
+    jr z, next_ind_found
+    inc hl
+    djnz next_ind_find
+next_ind_found:                  ; HL = 4-bit pattern (solid after the table)
+    ld e, (hl)
+    call next_ind_select
+    ld a, 24                    ; x = 280: ULA 248 + 32
+    out (c), a
+    ld a, 200                   ; y = 200: ULA 168 + 32
+    out (c), a
+    out (c), d
+    ld a, e
+    srl a
+    or 0xC0                     ; visible, fifth byte, N5..N0
+    out (c), a
+    ld a, e
+    rrca
+    rrca
+    and 0x40                    ; N6
+    or 0x80                     ; 4-bit pattern
+    out (c), a
+    ret
+
+; Disable and hide the sprite; preserves HL, DE.
+_next_ind_hide:
+    xor a
+    ld (_next_ind_on), a
+    call next_ind_select
+    xor a
+    out (c), a
+    out (c), a
+    out (c), a
+    out (c), a                  ; attribute 3 bit 7 clear: hidden
+    ret
+
+next_ind_select:
+    ld bc, 0x303B
+    ld a, NEXT_IND_SPRITE
+    out (c), a
+    ld c, 0x57
+    ret
+
+; Classic pattern offset, 4-bit sprite pattern; solid (offset 0) last.
+next_ind_shapes:
+    defb 7, 126                 ; empty: buffer pressure ring
+    defb 14, 125                ; away: side-lit sphere
+    defb 21, 123                ; medium latency
+    defb 27, 124                ; high latency
+    defb 122                    ; solid
+_next_ind_on:
+    defb 0
+ENDIF
 
 ; -----------------------------------------------------------------------------
 ; void draw_cursor_underline(uint8_t y, uint8_t col) __z88dk_callee
@@ -1284,7 +1527,6 @@ dcu_masks:
     ld e, a
     ld a, (_cursor_shift_held)
     xor e
-    or a
     jr z, dcu_draw
     ld a, h
     sub 7

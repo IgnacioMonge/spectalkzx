@@ -22,6 +22,7 @@ _input_cache_invalidate:
 ; Mask: 0x07FF (Low: 0xFF, High: 0x07)
 ; =============================================================================
 
+IFNDEF SPECTALK_SPECTRANEXT
 ; -----------------------------------------------------------------------------
 ; int16_t rb_pop(void)
 ; Saca un byte del buffer.
@@ -52,6 +53,7 @@ _rb_pop:
 rb_pop_empty:
     ld hl, -1
     ret
+ENDIF
 
 ; -----------------------------------------------------------------------------
 ; uint8_t rb_push(uint8_t b) __z88dk_fastcall
@@ -65,7 +67,7 @@ IFNDEF SPECTALK_SPECTRANEXT
 EXTERN _overlay_exec_active
     ld a, (_overlay_exec_active)
     or a
-    jr nz, _rb_push_full ; byte already consumed: preserve the loss boundary
+    jr nz, rb_push_overlay_drop ; never put a marker in executable overlay bytes
 ENDIF
 ENDIF
     ld a, l             ; Keep byte in A; OR A below clears Carry without changing it
@@ -105,9 +107,29 @@ _rb_push_ok:
     ret
 
 _rb_push_full:
+    ; Keep earlier complete lines (including PING/PONG) readable. A NUL at
+    ; the queued tail marks the gap before any subsequently accepted bytes.
+    ld hl, (_rb_head)
+    dec hl
+    ld a, h
+    and 7
+    ld h, a
+    ld de, _ring_buffer
+    add hl, de
+    ld (hl), 0
+    ld a, 1
+    ld (_rx_loss_pending), a
+    ld l, 0
+    ret
+
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+rb_push_overlay_drop:
     call _rx_discard_pending
     ld l, 0             ; Retornar 0 (Fallo/Lleno)
     ret
+ENDIF
+ENDIF
 
 ; -----------------------------------------------------------------------------
 ; _try_read_line_nodrain
@@ -115,124 +137,114 @@ _rb_push_full:
 ; de forma segura sin escribir en memoria hasta encontrar el \n.
 ; -----------------------------------------------------------------------------
 _try_read_line_nodrain:
-    ; Cache tail, available byte count, and rx_line write pointer for this
-    ; parser pass. UART drain cannot append while this routine is running.
-    ld de, (_rb_tail)       ; DE = ring tail offset
+    ; One pass per contiguous ring run. UART drain cannot append meanwhile.
+    ld hl, (_rx_pos)
+    ld de, _rx_line
+    add hl, de
+    ex de, hl               ; DE = rx_line write pointer
+
+trln_run:
+    ; HL = queued bytes up to the end of the ring.
+    ld bc, (_rb_tail)
     ld hl, (_rb_head)
     or a
-    sbc hl, de              ; HL = (head - tail) mod 2048 after mask
-    ld a, h
-    and 0x07
-    ld h, a
+    sbc hl, bc
+    jr z, trln_return_0
+    jr nc, trln_have_run
+    ld hl, MM_RING_SIZE + 1 ; carry set: SBC leaves size - tail
+    sbc hl, bc
+trln_have_run:
     push hl
-    exx
-    pop bc                  ; BC' = bytes available in ring
-    exx
-    ld hl, (_rx_pos)
-    ld bc, _rx_line
+    ld hl, _ring_buffer
+    add hl, bc
+    ex (sp), hl             ; [source], HL = queued run
+    ld b, h
+    ld c, l
+    ; Copy at most one byte past RX_LINE_MAX: rx_line still holds it, and it
+    ; proves the overflow if it is not CR or LF.
+    ld hl, _rx_line + RX_LINE_MAX + 1
+    or a
+    sbc hl, de
+    sbc hl, bc
+    jr nc, trln_source
     add hl, bc
     ld b, h
-    ld c, l                 ; BC = &rx_line[rx_pos]
+    ld c, l
+trln_source:
+    pop hl
 
-trln_loop:
-    ; 1. Comprobar si quedan bytes del snapshot inicial
-    exx
+trln_copy:
+    ld a, (hl)
+    cp 14                   ; LF, CR, NUL and rare control bytes leave the loop
+    ldi                     ; keeps carry; P/V = BC != 0
+    jr c, trln_control
+    jp pe, trln_copy
+    jr trln_run_end
+
+trln_control:
+    dec de                  ; forget the copy unless the byte belongs in the line
+    cp 0x0A
+    jr z, trln_run_end
+    cp 0x0D                 ; Ignorar \r
+    jr z, trln_more
+    or a                    ; NUL = UART gap marker: drop this line, resume at LF
+    jr nz, trln_keep
+    inc a
+    ld (_rx_overflow), a
+    jr trln_run_end
+trln_keep:
+    inc de
+trln_more:
     ld a, b
     or c
-    exx
-    jr z, trln_return_0
-    
-    ; 2. Leer byte del anillo
-    ld hl, _ring_buffer
-    add hl, de
-    ld a, (hl)          ; A = byte le?do
-    
-    ; 3. Avanzar Tail
-    inc de
-    res 3, d            ; M?scara 0x07: tail is 0..7FF, inc can only set bit 3
-    exx
-    dec bc              ; consume one byte from cached availability
-    exx
-IFDEF SPECTALK_NEXT
-    or a                ; NUL = UART gap marker: drop this line, resume at LF
-    jr z, trln_overflow_state
-ENDIF
-    
-    ; 4. Analyze character
-    cp 0x0D             ; Ignorar \r
-    jr z, trln_loop
-    
-    cp 0x0A             ; End of line \n
+    jp nz, trln_copy
+
+trln_run_end:
+    ; A = LF only when the line ended here; a finished run leaves anything else.
+    ld bc, 0 - _ring_buffer
+    add hl, bc
+    res 3, h                ; tail 0..800 wraps at the end of the ring
+    ld (_rb_tail), hl
+    cp 0x0A
     jr z, trln_newline
-    
-    ; 5. CR?TICO: Chequear desbordamiento ANTES de escribir (HARDENED)
-    ; BC is the live write pointer; limit is &_rx_line[RX_LINE_MAX].
     ld hl, _rx_line + RX_LINE_MAX
     or a
-    sbc hl, bc
-    jr c, trln_overflow_state
-    jr z, trln_overflow_state ; Si rx_pos >= 510, descartar
-    
-    ; 6. Save character (no hay overflow)
-    ld (bc), a
-    
-    ; 7. Incrementar posici?n
-    inc bc
-    jr trln_loop
-
-trln_overflow_state:
-    ; Marcar flag de overflow (ahora es uint8_t)
+    sbc hl, de
+    jr nc, trln_run
+    dec de                  ; stay at the limit and discard until LF
     ld a, 1
     ld (_rx_overflow), a
-    ; IMPORTANTE: NO escribir A en memoria, ni incrementar rx_pos.
-    ; Simply return to loop para consumir el siguiente byte.
-    jr trln_loop
+    jr trln_run
 
 trln_newline:
     ; Terminar string con NULL
     xor a
-    ld (bc), a
-    
-    ; Check if line had overflow (ahora es uint8_t)
+    ld (de), a
     ld hl, _rx_overflow
-    ld a, (hl)
-    or a
+    or (hl)
     jr z, trln_check_valid
-    
     ; If overflow, DISCARD line completa y resetear
     ld (hl), 0
-    ld bc, _rx_line
-    jr trln_loop        ; Look for next line
+    ld de, _rx_line
+trln_next_run:
+    jr trln_run
 
 trln_check_valid:
     ; If length > 0, valid line
-    ld a, c
-    sub _rx_line & 0xFF
-    ld l, a
-    ld a, b
-    sbc a, _rx_line >> 8
-    ld h, a
-    ld a, l
-    or h
-    jr z, trln_loop     ; Ignore empty lines
-    
-    ; ?xito: Reset rx_pos y retornar 1
-    ; Guardar longitud de la l?nea (rx_pos) para evitar strlen() en C
+    ld hl, 0 - _rx_line
+    add hl, de
+    ld a, h
+    or l
+    jr z, trln_next_run     ; Ignore empty lines
+    ; Guardar longitud de la linea para evitar strlen() en C
     ld (_rx_last_len), hl
-
-    ld hl, 0
-    ld (_rx_pos), hl
-    ld (_rb_tail), de
+    call _rx_pos_reset
     ld l, 1
     ret
 
 trln_return_0:
-    ld (_rb_tail), de
-    ld h, b
-    ld l, c
-    ld de, _rx_line
-    or a
-    sbc hl, de
+    ld hl, 0 - _rx_line
+    add hl, de
     ld (_rx_pos), hl
     ld l, 0
     ret

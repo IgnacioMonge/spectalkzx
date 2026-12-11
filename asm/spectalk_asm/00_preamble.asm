@@ -21,17 +21,11 @@
 ; Classic and native Next clear compiler and ASM state, including UART latches.
 ; Spectranext also clears driver state through its ROM-held byte.
 ; =============================================================================
-; Paged startup moves the last resident caller of this shared overlay ABI helper.
-IFDEF SPECTALK_NEXT
-SECTION rodata_user
-EXTERN ____sdcc_4_push_hlix
-    defw ____sdcc_4_push_hlix
-ELSE
+
 IFDEF SPECTALK_SPECTRANEXT
 SECTION rodata_user
 EXTERN ____sdcc_4_push_hlix
     defw ____sdcc_4_push_hlix
-ENDIF
 ENDIF
 
 SECTION code_crt_init
@@ -75,12 +69,54 @@ bss_loop:
     or c
     jr nz, bss_loop
 bss_zero_skip:
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+    ; Hide SPCTLK9 in the top bitmap third until startup clears it.
+    ld hl, 0x5800
+    call zero_fill_256
+IFDEF SPECTALK_CLASSIC128
+    ; 128K overlay cache probe, under DI and without the stack while a bank
+    ; is paged: banks 4 and 6 must each keep their own marker at _ovl_bank_ok
+    ; while bank 0 keeps its cleared byte. A 48K machine, locked 0x7FFD
+    ; paging, an unwritable bank or aliased banks leave the flag 0. Ends on
+    ; ROM 1 (ROM 3 on +2A/+3) and bank 0, the 48K ROM and top 16K this
+    ; program runs with.
+EXTERN _ovl_bank_ok
+classic_bank_probe_start:
+    ld hl, _ovl_bank_ok
+    ld bc, 0x7ffd       ; OUT (n), A would emit 0x1xFD, which +2A/+3 decode as 0x1FFD
+    ld a, MM_128_PORT_OVL
+    out (c), a
+    ld (hl), a
+    ld a, MM_128_PORT_DATA
+    out (c), a
+    ld (hl), a
+    ld a, MM_128_PORT_OVL
+    out (c), a
+    xor (hl)           ; OUT keeps A: compare bank 4 with its own marker
+    ld e, a
+    ld a, MM_128_PORT_DATA
+    out (c), a
+    xor (hl)           ; 0 when bank 6 kept its marker
+    ld d, a
+    ld a, MM_128_PORT_NORMAL
+    out (c), a
+    ld a, e
+    or d
+    or (hl)             ; and bank 0 its cleared byte
+    sub 1
+    sbc a, a
+    ld (hl), a
+classic_bank_probe_end:
+ENDIF
+ENDIF
+ENDIF
     ; OPT-SHRINK: zero_fill_256 subroutine saves 5B for 2 identical fills
     ; Zero Printer Buffer: 0x5B00..0x5BFF (256 bytes)
     ld hl, 0x5B00
     call zero_fill_256
     ; Zero CHANS workspace: 0x5CB6..0x5DB5 (256 bytes)
-    ld hl, 0x5CB6
+    ld hl, MM_LINE_BUFFER
     call zero_fill_256
     ; Zero UDG area: 0xFF58..0xFFF1 (154 bytes)
     ld hl, 0xFF58
@@ -89,11 +125,9 @@ udg_zero_loop:
     ld (hl), a
     inc hl
     djnz udg_zero_loop
-IFDEF SPECTALK_SPECTRANEXT
     ; The fixed user-mode string is outside compiler BSS.  An initial NUL is
     ; sufficient to make it empty before the first status-bar render.
     ld (_user_mode), a
-ENDIF
     ; --- IM2 removed ---
     ; IM2 was dead code: frame_wait() uses IM1 exclusively.
     ; The CRT IM2 setup was overwriting BSS at $FC00+ (bpe_dict, esx_* vars).
@@ -128,11 +162,9 @@ SCREEN_HEIGHT   EQU 24          ; Physical screen height in rows
 ; =============================================================================
 ; CONSTANTS - Ring Buffer
 ; =============================================================================
-; WARNING-M14: Estas constantes DEBEN coincidir con spectalk.h
-; RING_BUFFER_SIZE=2048, RING_BUFFER_MASK=0x07FF
-RING_SIZE       EQU 2048        ; == RING_BUFFER_SIZE  (spectalk.h:85)
-RING_MASK       EQU 0x07FF      ; == RING_BUFFER_MASK  (spectalk.h:86)
-RX_LINE_MAX     EQU 510         ; == RX_LINE_SIZE - 2  (spectalk.h:103)
+; Base and size: MM_RING_BASE/MM_RING_SIZE in include/memory_map.inc. The wrap
+; code assumes 2048 bytes (res 3,h / and 0x07); test_memory_map.py checks it.
+RX_LINE_MAX     EQU 510         ; == RX_LINE_SIZE - 2  (spectalk_contract.h)
 
 ; =============================================================================
 ; PUBLIC FUNCTIONS (visible from C)
@@ -151,7 +183,6 @@ PUBLIC _l_channel_flags_ptr
 PUBLIC _channel_dec_users
 PUBLIC _friend_initial_match
 PUBLIC _is_tracked_friend
-PUBLIC _irc_param_0
 PUBLIC _irc_param_1
 PUBLIC _irc_param_2
 PUBLIC _rx_pos_reset
@@ -160,7 +191,6 @@ PUBLIC _leave_ix
 PUBLIC _ld_hl_ix4
 PUBLIC _ld_hl_ixm2
 PUBLIC _ld_hl_ix6
-PUBLIC _ld_hl_ixm4
 PUBLIC _st_hl_ix4
 PUBLIC _st_hl_ixm2
 PUBLIC _set_border
@@ -168,7 +198,6 @@ PUBLIC _check_caps_toggle
 PUBLIC _key_shift_held
 PUBLIC _input_cache_invalidate
 PUBLIC _print_str64_char
-PUBLIC _print_line64_fast
 PUBLIC _print_status_left54_fast
 PUBLIC _draw_indicator
 PUBLIC _draw_cursor_underline
@@ -181,7 +210,9 @@ PUBLIC _st_stristr
 PUBLIC _u16_to_dec
 PUBLIC _str_to_u16
 PUBLIC _uart_send_string
+IFNDEF SPECTALK_SPECTRANEXT
 PUBLIC _rb_pop
+ENDIF
 PUBLIC _rb_push
 PUBLIC _try_read_line_nodrain
 PUBLIC _reapply_screen_attributes
@@ -189,11 +220,14 @@ PUBLIC _cls_fast
 PUBLIC _uart_drain_to_buffer
 PUBLIC _main_print
 PUBLIC _main_newline
-PUBLIC _main_hline
 PUBLIC _overlay_header
 PUBLIC _tokenize_params
 PUBLIC _sb_append
-PUBLIC _draw_badge_dither
+PUBLIC _sb_build_status
+PUBLIC _sb_format_channel
+EXTERN _sb_pick_status
+EXTERN _extract_network_short
+EXTERN _S_SERVER
 PUBLIC _notif_clear
 PUBLIC _notif_draw
 PUBLIC _ikkle_draw
@@ -212,7 +246,6 @@ PUBLIC _irc_send_cmd2
 PUBLIC _ensure_args
 PUBLIC _fast_u8_to_str
 PUBLIC _print_big_str
-PUBLIC _sb_put_u8_2d
 PUBLIC _puts_u8_nolz
 PUBLIC _has_other_mention
 PUBLIC _input_word_left
@@ -241,6 +274,8 @@ EXTERN _g_ps64_y
 EXTERN _g_ps64_col
 EXTERN _g_ps64_attr
 EXTERN _ay_uart_send
+EXTERN _current_theme
+EXTERN _connection_state
 EXTERN _theme_attrs
 ; theme_attrs[] offsets (must match spectalk.h #defines)
 TA_BANNER   EQU 0
@@ -261,23 +296,18 @@ EXTERN uartRead         ; CF=1/A=byte si hay datos (divMMC backend)
 ; (mapped to system RAM: Printer Buffer, CHANS workspace)
 EXTERN _irc_pass
 EXTERN _nickserv_pass
-EXTERN _network_name
-EXTERN _irc_is_away
-EXTERN _buffer_pressure
-EXTERN _ping_latency
-EXTERN _pagination_active
-EXTERN _pagination_lines
 EXTERN _pagination_pause
 ; _main_newline is implemented below in this file
 ; EXTERN _main_newline
-EXTERN _main_col
-EXTERN _main_line
+EXTERN _pane_split
+EXTERN _pane_x0
+EXTERN _pane_w
+EXTERN _pane_req
 EXTERN _channel_context_next_row
-EXTERN _wrap_indent
 
 ; Ring buffer ? fixed address outside BSS (between BSS and stack)
 PUBLIC _ring_buffer
-defc _ring_buffer = 0xF500
+defc _ring_buffer = MM_RING_BASE
 EXTERN _rb_head
 EXTERN _rb_tail
 EXTERN _rx_line
@@ -285,26 +315,17 @@ PUBLIC _overlay_slot
 defc _overlay_slot = _rx_line   ; alias ? mutually exclusive with IRC receive
 EXTERN _rx_pos
 EXTERN _rx_overflow
+EXTERN _rx_loss_pending
 EXTERN _rx_last_len
 
 ; Ignore list (para is_ignored)
 ; Fixed high RAM: ring_buffer ends at $FCFF, stack reserve starts at $FD58.
 PUBLIC _ignore_list
-defc _ignore_list = 0xFD00  ; 80B (MAX_IGNORES * 16), $FD00-$FD4F
-IFDEF SPECTALK_SPECTRANEXT
+defc _ignore_list = MM_IGNORE_BASE  ; 80B (MAX_IGNORES * 16), $FD00-$FD4F
 PUBLIC _user_mode
-defc _user_mode = 0xFD50    ; 6B, immediately before the $FD58 stack reserve
-ENDIF
+defc _user_mode = MM_USER_MODE    ; 6B, immediately before the $FD58 stack reserve
 EXTERN _ignore_count
 ; _big_status removed (big mode eliminated)
-
-; =============================================================================
-; RING BUFFER CONSTANTS
-; Size: 2048 bytes (MUST match RING_BUFFER_SIZE in spectalk.h)
-; =============================================================================
-DEFC RB_MASK_H = 0x07   ; High byte mask for 2048 (0x0800)
-                         ; WARNING: If RING_BUFFER_SIZE changes in C,
-                         ; this MUST be updated: 2048?0x07, 4096?0x0F, etc.
 
 ; =============================================================================
 ; SCRATCH TRANSITORIO - Printer Buffer tail ($5BC0-$5BFF, 64B)
@@ -316,14 +337,29 @@ DEFC RB_MASK_H = 0x07   ; High byte mask for 2048 (0x0800)
 ; Zero-fill inicial cubierto por CRT init (zero_fill_256 en $5B00).
 ; =============================================================================
 defc glyph_buffer    = 0x5BC0  ; 7B  scratch unpack_glyph
-defc plf_left_buf    = 0x5BC8  ; 8B  scratch print_line64_fast (nibbles izq)
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+PUBLIC _names_friend_buf
+defc _names_friend_buf = MM_SYSVAR_A  ; 47B NAMES friend list (cosmetic if lost)
+IF MM_SYSVAR_A_SIZE < 47
+    defb 1 / 0
+ENDIF
+ENDIF
+ENDIF
+; $5BC7-$5BCF 9B unused by renderers; _net_short_buf reaches $5BCB
 defc plf_attr_val    = 0x5BD0  ; 1B  scratch print_line64_fast
 defc plf_y_val       = 0x5BD1  ; 1B  scratch print_line64_fast
 EXTERN _plf_start_byte          ; persistent caller state in compiler BSS
 EXTERN _plf_pair_count          ; persistent optional limit in compiler BSS
 defc bpe_rstack      = 0x5BD3  ; 16B BPE return stack (8 niveles x 2B)
 defc bpe_rsp         = 0x5BE3  ; 2B  BPE stack pointer
-defc _net_short_buf  = bpe_rstack ; 12B status temp, copied before render/BPE
+IF (bpe_rstack & 0xFF) > 0xEF
+    defb 1 / 0          ; _main_puts compares bpe_rsp low bytes in one page
+ENDIF
+; 12B status temp over the glyph scratch and the unused bytes after it. The
+; status builders copy it out before any glyph is unpacked. It must not share
+; the BPE stack: pagination_pause() redraws the status bar inside main_puts.
+defc _net_short_buf  = glyph_buffer
 ; $5BE5-$5BE6 2B  main_print_wrapped_ram() last-space scratch
 ; $5BE7-$5BEE 8B  C fmt_buf transient decimal/time scratch
 ; $5BEF unused
@@ -349,19 +385,81 @@ IFDEF SPECTALK_SPECTRANEXT
 PUBLIC _theme_attrs
 PUBLIC _last_pm_nick
 defc _theme_attrs  = 0x5B94  ; 20B, $5B94-$5BA7
-defc _last_pm_nick = 0x5BA8  ; 18B, $5BA8-$5BB9
-defc cache_scr_base = 0x5BBA ; 2B
-defc cache_atr_base = 0x5BBC ; 2B
-defc cache_row_y     = 0x5BBE ; 1B; $5BBF remains free
+defc _last_pm_nick = 0x5BA8  ; 22B, $5BA8-$5BBD; $5BBE-$5BBF free
+ENDIF
+IFNDEF SPECTALK_NEXT
+IFNDEF SPECTALK_SPECTRANEXT
+defc CLASSIC_FIXED_ROW_CACHE = 1
+ENDIF
+ENDIF
+IFDEF CLASSIC_FIXED_ROW_CACHE
+defc cache_scr_base = MM_CLASSIC_ROW_CACHE
+defc cache_atr_base = MM_CLASSIC_ROW_CACHE + 2
+defc cache_row_y = MM_CLASSIC_ROW_CACHE + 4
 ELSE
-cache_scr_base: defs 2  ; Screen base addr cacheada (print_str64_char)
-cache_atr_base: defs 2  ; Attr base addr cacheada (print_str64_char)
-cache_row_y:   defs 1   ; Fila Y del cache (0xFF = inv?lido)
-                        ; NOTA: cache_row_y DEBE estar en BSS. Si esxDOS
-                        ; dejase aquí un valor != 0xFF coincidente con y
-                        ; actual, next lookup tendría cache hit falso.
+cache_scr_base: defs 2
+cache_atr_base: defs 2
+cache_row_y:    defs 1
 ENDIF
 
+; Contiguous zero-reset BSS blocks (KEEPALIVE 7B < SESSION 44B, NAMES 10B, SEARCH 14B)
+PUBLIC _server_silence_frames, _keepalive_ping_sent, _keepalive_timeout, _lagmeter_counter
+PUBLIC _closed_reported, _friends_ison_sent, _irc_is_away, _away_reply_cd, _ctcp_reply_cd
+PUBLIC _autoaway_counter, _autoaway_active, _ping_latency
+PUBLIC _sntp_waiting, _sntp_queried, _network_name
+PUBLIC _autojoin_defer_flags, _autojoin_ident_grace, _post_cancel_quiet
+PUBLIC _count_sync_idle_frames, _count_sync_quits
+PUBLIC _names_pending, _names_timeout_frames, _counting_new_users, _names_count_acc
+PUBLIC _show_names_list, _names_was_manual, _search_data_lost
+PUBLIC _buffer_pressure
+PUBLIC _pagination_active, _pagination_count, _pagination_lines
+PUBLIC _search_mode, _search_index, _pagination_timeout
+PUBLIC _search_flush_state, _search_flush_stable, _search_pending_type
+PUBLIC _search_header_rcvd, _search_saw_server_notice
+
+_server_silence_frames:    defs 2
+_keepalive_ping_sent:      defs 1
+_keepalive_timeout:        defs 2
+_lagmeter_counter:         defs 2
+KEEPALIVE_ZERO_END:
+_closed_reported:          defs 1
+_friends_ison_sent:        defs 1
+_irc_is_away:              defs 1
+_away_reply_cd:            defs 1
+_ctcp_reply_cd:            defs 1
+_autoaway_counter:         defs 2
+_autoaway_active:          defs 1
+_ping_latency:             defs 1
+_sntp_waiting:             defs 1
+_sntp_queried:             defs 1
+_network_name:             defs 12
+_autojoin_defer_flags:     defs 1
+_autojoin_ident_grace:     defs 1
+_post_cancel_quiet:        defs 1
+_count_sync_idle_frames:   defs 1
+_count_sync_quits:         defs 1
+_names_pending:            defs 1
+_names_timeout_frames:     defs 2
+_counting_new_users:       defs 1
+_names_count_acc:          defs 2
+_show_names_list:          defs 1
+_names_was_manual:         defs 1
+_search_data_lost:         defs 1
+SESSION_ZERO_END:
+_buffer_pressure:          defs 1
+NAMES_ZERO_END:
+_pagination_active:        defs 1
+_pagination_count:         defs 2
+_pagination_lines:         defs 1
+_search_mode:              defs 1
+_search_index:             defs 2
+_pagination_timeout:       defs 1
+_search_flush_state:       defs 1
+_search_flush_stable:      defs 1
+_search_pending_type:      defs 1
+_search_header_rcvd:       defs 1
+_search_saw_server_notice: defs 1
+SEARCH_ZERO_END:
 
 SECTION code_user
 

@@ -1,8 +1,7 @@
 """Focused host regressions for UI/protocol assembly safety contracts."""
 
 from pathlib import Path
-from bpe_compress import generate_dict_binary
-from bpe_build import patch_spectalk_c
+from bpe_compress import TOKEN_START as T, generate_dict_binary
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,27 +73,31 @@ def irc_command(cmd: str, p1: str | None, p2: str | None) -> str:
 
 
 def valid_bpe_dictionary(dictionary: bytes) -> bool:
-    if len(dictionary) != 74 * 3:
+    if len(dictionary) != 74 * 2:
         return False
-    token = 0x80
-    for pos in range(0, len(dictionary), 3):
-        left, right, terminator = dictionary[pos : pos + 3]
-        if not left or not right or left >= token or right >= token or terminator:
+    token = T
+    for pos in range(0, len(dictionary), 2):
+        left, right = dictionary[pos : pos + 2]
+        if not left or not right or left >= token or right >= token:
             return False
         token += 1
     return True
 
 
 def expand_bpe(data: bytes, dictionary: bytes) -> bytes:
+    assert len(dictionary) in (148, 222), "unexpected BPE dictionary layout"
+    stride = len(dictionary) // 74
+    if stride == 3:
+        assert not any(dictionary[2::3]), "legacy BPE entry terminators must be NUL"
     output = bytearray()
-    stack = list(reversed(data))
+    stack = [(byte, 0) for byte in reversed(data)]
     while stack:
-        byte = stack.pop()
-        if byte < 0x80:
+        byte, depth = stack.pop()
+        if byte < T:
             output.append(byte)
-        elif byte <= 0xC9:
-            pos = (byte - 0x80) * 3
-            stack.extend((dictionary[pos + 1], dictionary[pos]))
+        elif byte < T + 74 and depth < 8:
+            pos = (byte - T) * stride
+            stack.extend(((dictionary[pos + 1], depth + 1), (dictionary[pos], depth + 1)))
         # Invalid high tokens are dropped, matching the display decoder.
     return bytes(output)
 
@@ -145,26 +148,60 @@ def behavior_regressions() -> None:
     assert irc_command("AWAY", None, None) == "AWAY\r\n"
     assert irc_command("TOPIC", "#zx", "") == "TOPIC #zx :\r\n"
 
-    dictionary = b"AB\0" * 74
+    dictionary = b"AB" * 74
     assert valid_bpe_dictionary(dictionary)
-    generated = generate_dict_binary([(65, 66), (0x80, 67)])
-    assert len(generated) == 222 and valid_bpe_dictionary(generated)
-    assert expand_bpe(b"\x81", generated) == b"ABC"
-    patched = patch_spectalk_c("esx_count = 373; if (esx_result < 373)", 595)
-    assert "esx_count = 595; if (esx_result < 595)" in patched
-    missing_nul = bytearray(dictionary)
-    missing_nul[2] = 1
-    assert not valid_bpe_dictionary(missing_nul)
+    generated = generate_dict_binary([(65, 66), (T, 67)])
+    assert len(generated) == 148 and valid_bpe_dictionary(generated)
+    assert expand_bpe(bytes((T + 1,)), generated) == b"ABC"
+    legacy = b"".join(generated[pos:pos + 2] + b"\0" for pos in range(0, 148, 2))
+    assert len(legacy) == 222 and expand_bpe(bytes((T + 1,)), legacy) == b"ABC"
+    assert not valid_bpe_dictionary(legacy), "production accepts only packed pairs"
+    malformed_legacy = bytearray(legacy)
+    malformed_legacy[2] = 1
+    try:
+        expand_bpe(bytes((T,)), malformed_legacy)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("legacy BPE expansion accepted a non-NUL terminator")
+    zero_operand = bytearray(dictionary)
+    zero_operand[1] = 0
+    assert not valid_bpe_dictionary(zero_operand)
+    assert not valid_bpe_dictionary(dictionary[:-1])
+    assert not valid_bpe_dictionary(dictionary + b"AB")
     cycle = bytearray(dictionary)
-    cycle[0] = 0x80
+    cycle[0] = T
     assert not valid_bpe_dictionary(cycle)
     future_reference = bytearray(dictionary)
-    future_reference[3] = 0x81
+    future_reference[2] = T + 1
     assert not valid_bpe_dictionary(future_reference)
-    assert expand_bpe(b"X\x80\xCAZ", dictionary) == b"XABZ"
+    assert expand_bpe(b"X" + bytes((T, T + 74)) + b"Z", dictionary) == b"XABZ"
+    both_children = [(65, 66)] + [(T - 1 + i, T - 1 + i) for i in range(1, 8)]
+    nested = generate_dict_binary(both_children)
+    assert expand_bpe(bytes((T + 7,)), nested) == b"AB" * 128
+    # Runtime depth stays eight even when entering a right child after a pop.
+    too_deep = bytearray(nested)
+    too_deep[16:18] = bytes((T + 7,)) * 2
+    assert expand_bpe(b"X" + bytes((T + 8,)) + b"Z", too_deep) == b"XZ"
+    try:
+        generate_dict_binary(both_children + [(T + 7, T + 7)])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("generator accepted an expansion deeper than eight")
+    for invalid in ([(0, 65)], [(T, 65)], [(T + 1, 65)]):
+        try:
+            generate_dict_binary(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("generator accepted malformed operands")
 
 
 def source_contracts() -> None:
+    # The startup DAT read uses the contract size; bpe_build.py no longer patches literals.
+    startup = text("src/spectalk.c")
+    assert "esx_count = DAT_BOOTSTRAP_SIZE;" in startup and "esx_result < DAT_BOOTSTRAP_SIZE" in startup
     output = text("asm/spectalk_asm/50_main_output.asm")
     slow = between(output, "mp_slow:", "mp_fast:")
     assert "call _main_puts" in slow and "ld a, 0" in slow
@@ -176,26 +213,42 @@ def source_contracts() -> None:
     instructions = [line.split(";", 1)[0].strip() for line in done.splitlines()[1:]]
     assert [line for line in instructions if line] == ["ld a, b", "ld (_main_col), a", "ret"]
     pop = between(output, "puts_bpe_pop:", "puts_opt_done:")
-    assert "cp 0xD3" in pop and "jr z, puts_opt_done" in pop
-    exact = between(output, "mpwr_scan_next:", "mpwr_use_space:")
-    assert exact.index("ld a, (hl)") < exact.index("jr z, mpwr_cut_end") < exact.index("ld hl, (mpwr_last_space)")
+    assert "cp bpe_rstack & 0xFF" in pop and "jp z, puts_bpe_drained" in pop
+    # BPE bounds derive from bpe_rstack; the preamble rejects a page-crossing stack.
+    assert "0xD3" not in output and "0xE3" not in output
+    preamble = text("asm/spectalk_asm/00_preamble.asm")
+    assert "IF (bpe_rstack & 0xFF) > 0xEF\n    defb 1 / 0" in preamble
+    # Literal continuation SMC: only an empty-stack observation selects the loop.
+    entry = between(output, "puts_slow_entry:", "puts_opt_loop:")
+    assert entry.index("ld (bpe_rsp), hl") < entry.index("puts_bpe_drained:")
+    drained = between(output, "puts_bpe_drained:", "puts_opt_loop:")
+    assert "ld hl, puts_opt_loop\n    ld (puts_opt_cont + 1), hl" in drained
+    cont = between(output, "puts_opt_cont:", "puts_opt_wrap:")
+    assert [line.strip() for line in cont.splitlines()[1:] if line.strip() and not line.strip().startswith(";")] == ["jp puts_opt_loop"]
+    assert output.count("jp puts_opt_loop") == 1 and output.count("(puts_opt_cont + 1)") == 2
+    assert "jp puts_opt_cont" in between(output, "puts_opt_nl:", "puts_reload_nl:")
+    exact = between(output, "ws_scan_next:", "ws_cut_hard:")
+    assert exact.index("ld a, (hl)") < exact.index("jr z, ws_cut_here") < exact.index("ld hl, (mpwr_last_space)")
     reload = between(output, "puts_reload_nl:", "; --- BPE expansion")
     assert "ld c, a\n    ld (_g_ps64_attr), a" in reload
-    screen = text("asm/spectalk_asm/40_text_numeric_screen.asm")
-    hline = between(screen, "_main_hline:", "; void uart_drain_to_buffer")
+    hline = text("asm/spectalk_asm/main_hline.asm")
     assert hline.index("call nz, _main_newline") < hline.index("cp 64") < hline.index("ret z") < hline.index("call _compute_screen_base")
     scan = between(output, "mp_scan:", "mp_bpe_slow:")
     assert scan.index("cp 10") < scan.index("jr z, mp_bpe_slow") < scan.index("add a, a")
     names = between(output, "nrg_skip_spaces:", "nrg_token:")
     assert "cp 33" in names and "jr nc, nrg_token" in names and "inc hl" in names
     bpe = between(output, "puts_bpe_expand:", "puts_bpe_overflow:")
-    assert bpe.index("inc de") < bpe.index("cp 0xCA") < bpe.index("jp nc, puts_opt_loop")
+    assert bpe.index(f"cp 0x{T + 74:02X}") < bpe.index("jp nc, puts_bpe_pop")
+    assert "cp 8" in bpe and "cp (bpe_rstack + 16) & 0xFF" in bpe
+    assert "add hl, hl" in bpe and "add hl, bc" in bpe
+    assert "ld (hl), b" in bpe and "ld (hl), a" in bpe
+    assert bpe.index("ld hl, puts_bpe_pop") < bpe.index("ld (puts_opt_cont + 1), hl") < bpe.index("ld (hl), b")
 
     rendering = text("asm/spectalk_asm/30_rendering.asm")
-    fast = between(rendering, "_print_line64_fast:", "plf_pair_loop:")
+    fast = between(rendering, "plf_regs:", "plf_pair_loop:")
     assert "ld a, (_plf_start_byte)\n    cp 32\n    jp nc, plf_no_ldir" in fast
     validator = between(rendering, "_bpe_validate:", "; GLYPH DECOMPRESSOR")
-    for contract in ("ld b, 74", "ld c, 0x80", "cp c", "or a", "djnz bv_entry"):
+    for contract in ("ld b, 74", f"ld c, 0x{T:02X}", "cp c", "or a", "djnz bv_entry"):
         assert contract in validator
     assert rendering.count("PUBLIC _bpe_validate") == 1
 
@@ -227,15 +280,17 @@ def source_contracts() -> None:
     # autoaway <=60 or timezone absolute value <=12.
     local = text("overlay/local_cmds_ovl.c")
     timezone = text("overlay/overlay_entry5.asm")
-    assert "raw > 60" in local and local.count("puts_u8_nolz(") == 2
+    assert "raw > 60" in local and local.count("puts_u8_nolz(") == 1
     assert "cp 13" in timezone and timezone.count("_puts_u8_nolz") == 2
 
     app = text("src/spectalk.c")
     redraw = between(app, "void redraw_input_full(void)", "static void input_clear")
     assert redraw.index("input_cache_invalidate();") < redraw.index("redraw_input_asm();")
     cursor = between(app, "void refresh_cursor_char(", "// Wrappers to avoid")
-    assert "print_char64(row, col, c, ATTR_INPUT);" in cursor
-    assert "input_cache_char[r][col] = (uint8_t)c;" in cursor
+    hide = cursor[cursor.index("rcc_hide:"):]
+    # the cache byte is written after the glyph, at 0x5B00 + abs_pos (E)
+    assert hide.index("call _print_char64") < hide.index("ld (hl),c")
+    assert "ld h,0x5b" in hide and "ld l,e" in hide
 
 
 def main() -> None:

@@ -4,6 +4,7 @@
 from gen_next_nex import (
     DAT_MAX_SIZE,
     OVERLAY_BASE,
+    OVERLAY_COUNT,
     checked_dat_bank_count,
     parse_atlas,
 )
@@ -21,7 +22,7 @@ def rejected(data: bytes) -> None:
 
 def main() -> None:
     overlays = []
-    for _ in range(8):
+    for _ in range(OVERLAY_COUNT):
         overlay = bytearray((1, 0, 0, 0, 0xC9))
         overlay[2:4] = (OVERLAY_BASE + 4).to_bytes(2, "little")
         overlays.append(bytes(overlay))

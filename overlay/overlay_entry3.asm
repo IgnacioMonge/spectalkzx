@@ -11,10 +11,11 @@ EXTERN _bookmarks_delete_store_ovl
 ENDIF
 
 IFDEF SPECTALK_SPECTRANEXT
-    dw 1                      ; entry_count = 1
-    dw _whatsnew_render       ; entry 0 → what's new
+    EXTERN _local_setting_cmd_ovl
+    dw 2
+    dw _whatsnew_render, _local_setting_cmd_ovl ; entries 0/1 → what's new
 ELSE
-    dw 4                      ; entry_count = 4
+    dw 4
     dw _whatsnew_render       ; entry 0 → what's new
     dw _bookmarks_apply_ovl   ; entry 1
     dw _bookmarks_save_ovl    ; entry 2

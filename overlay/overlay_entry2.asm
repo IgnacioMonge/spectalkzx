@@ -17,13 +17,21 @@ EXTERN _esx_fread
 EXTERN _esx_fseek_set
 DEFC DATA_FREAD = _esx_fread
 DEFC DATA_FSEEK = _esx_fseek_set
+IFNDEF SPECTALK_SPECTRANEXT
+EXTERN earth_packet_load
+DEFC DATA_PACKET_READ = earth_packet_load
+ELSE
+DEFC DATA_PACKET_READ = DATA_FREAD
+ENDIF
 ENDIF
 EXTERN _esx_result
+IFNDEF SPECTALK_NEXT
 EXTERN _earth_apply_frame_delta
 EXTERN _earth_apply_attr_delta
 EXTERN _earth_validate_frame_delta
 EXTERN _earth_validate_attr_delta
 EXTERN _earth_draw_frame
+ENDIF
 DEFC EARTH_PACKET_SIZE  = 512
 
 IFDEF SPECTALK_NEXT
@@ -40,16 +48,25 @@ ENDIF
 ENDIF
 
 DEFC EARTH_FRAME_COUNT  = 24
-DEFC EARTH_DELTA_OFFSET = 2048
+IFNDEF SPECTALK_NEXT
+DEFC EARTH_DELTA_OFFSET = 2048  ; native Next DAT omits Earth
+ENDIF
 
 PUBLIC _globe_tick_ovl
 PUBLIC _earth_ready
 PUBLIC _frame_idx
 
-    dw 3                      ; entry_count = 3
+IFDEF SPECTALK_NEXT
+    dw 4
+ELSE
+    dw 3
+ENDIF
     dw _about_render_ovl      ; entry 0 → about
     dw _about_close_ovl       ; entry 1 → close about DAT handle
     dw _globe_tick_ovl        ; entry 2 → globe animation tick
+IFDEF SPECTALK_NEXT
+    dw next_earth_expand      ; entry 3 → expand native NEX resources at startup
+ENDIF
 
 ; ==============================================================================
 ; ENTRY 2 — Fast ASM Tick (transplanted from C)
@@ -71,10 +88,12 @@ ELSE
 
     ld hl, EARTH_PACKET_BUFFER
     ld (_esx_buf), hl
+IFDEF SPECTALK_SPECTRANEXT
     ld hl, EARTH_PACKET_SIZE
     ld (_esx_count), hl
+ENDIF
     di
-    call DATA_FREAD
+    call DATA_PACKET_READ
 
 IFDEF SPECTALK_SPECTRANEXT
     ld hl, (_esx_result)
@@ -93,7 +112,15 @@ ENDIF
     ld a, b
     or c
     jp z, about_tick_fail
+IFDEF SPECTALK_SPECTRANEXT
     ld hl, EARTH_PACKET_SIZE - 4
+ELSE
+    ld hl, (_esx_count)          ; exact compact length, also on cache hits
+    dec hl
+    dec hl
+    dec hl
+    dec hl
+ENDIF
     or a
     sbc hl, bc
     jp c, about_tick_fail
@@ -111,11 +138,24 @@ ENDIF
 
     push hl
     add hl, bc
+IFDEF SPECTALK_SPECTRANEXT
     ld de, EARTH_PACKET_BUFFER + EARTH_PACKET_SIZE + 1
+ELSE
+    ld de, (_esx_count)
+    push hl
+    ld hl, EARTH_PACKET_BUFFER
+    add hl,de
+    ex de,hl
+    pop hl
+ENDIF
     or a
     sbc hl, de
     pop hl
+IFDEF SPECTALK_SPECTRANEXT
     jp nc, about_tick_fail
+ELSE
+    jp nz, about_tick_fail
+ENDIF
 
     call _earth_validate_attr_delta
     jp c, about_tick_fail
@@ -161,6 +201,7 @@ ENDIF
 IFDEF SPECTALK_NEXT
     PUBLIC next_earth_open
     PUBLIC next_earth_close
+    EXTERN _current_theme
     EXTERN earth_apply_delta
     INCLUDE "overlay/earth_next.asm"
 ENDIF

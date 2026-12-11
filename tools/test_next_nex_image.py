@@ -6,7 +6,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from next_earth import FIRST_BANK as EARTH_FIRST_BANK, STARFIELD_BANK, pack_earth
+from next_banner import BANK_COUNT as BANNER_BANK_COUNT, FIRST_BANK as BANNER_FIRST_BANK, l2_banks
+from next_earth import FIRST_BANK as EARTH_FIRST_BANK, STARFIELD_BANK, pack_earth_nex
 
 from gen_next_nex import (
     ABOUT_OVERLAY_INDEX,
@@ -18,6 +19,7 @@ from gen_next_nex import (
     MAIN_BANKS,
     OVERLAY_BASE,
     OVERLAY_FIRST_BANK,
+    EXTRA_OVERLAY_BANK,
     OVERLAY_SIZE_OFFSET,
     PAGE_SIZE,
     parse_atlas,
@@ -63,12 +65,14 @@ def main() -> None:
     dat = args.dat.read_bytes()
     stored_source = len(dat).to_bytes(2, "little") + dat
     dat_bank_count = (len(stored_source) + BANK_SIZE - 1) // BANK_SIZE
-    earth = pack_earth()
+    earth = pack_earth_nex()
     earth_bank_ids = list(range(EARTH_FIRST_BANK, EARTH_FIRST_BANK + len(earth) // BANK_SIZE))
     bank_ids = ([bank for bank, _ in MAIN_BANKS]
                 + list(range(OVERLAY_FIRST_BANK, OVERLAY_FIRST_BANK + 4))
                 + list(range(DAT_FIRST_BANK, DAT_FIRST_BANK + dat_bank_count))
-                + earth_bank_ids)
+                + earth_bank_ids
+                + list(range(BANNER_FIRST_BANK, BANNER_FIRST_BANK + BANNER_BANK_COUNT))
+                + [EXTRA_OVERLAY_BANK])
     assert len(set(bank_ids)) == len(bank_ids)
     assert header[9] == len(bank_ids)
     assert {bank for bank in range(112) if header[18 + bank]} == set(bank_ids)
@@ -97,6 +101,7 @@ def main() -> None:
         raise AssertionError("overlapping overlay extents were accepted")
 
     overlay_bytes = b"".join(banks[bank] for bank in range(OVERLAY_FIRST_BANK, OVERLAY_FIRST_BANK + 4))
+    overlay_bytes += banks[EXTRA_OVERLAY_BANK]
     for index, overlay in enumerate(parse_atlas(atlas)):
         page = overlay_bytes[index * PAGE_SIZE : (index + 1) * PAGE_SIZE]
         if index == ABOUT_OVERLAY_INDEX:
@@ -121,8 +126,11 @@ def main() -> None:
     assert not any(stored_dat[len(stored_source) :])
     assert b"".join(banks[bank] for bank in earth_bank_ids) == earth
     assert all(bank not in banks for bank in range(STARFIELD_BANK, STARFIELD_BANK + 3))
+    banner = b"".join(banks[bank] for bank in range(BANNER_FIRST_BANK, BANNER_FIRST_BANK + BANNER_BANK_COUNT))
+    assert banner == l2_banks()
     assert int.from_bytes(header[12:14], "little") == symbols["__register_sp"]
-    print("NEX resident, eight overlay pages, DAT and 48 colour Earth frames verified byte for byte")
+    print("NEX resident, ten overlay pages, DAT, 48 colour Earth frames and Layer 2 banner "
+          "verified byte for byte")
 
 
 if __name__ == "__main__":

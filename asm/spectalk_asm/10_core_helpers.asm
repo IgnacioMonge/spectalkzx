@@ -25,14 +25,10 @@ _channel_name_ptr:
     ret
 
 ; -----------------------------------------------------------------------------
-; irc_param_N: fixed-index wrappers for hot irc_param(0..2) call sites.
+; irc_param_N: fixed-index wrappers for hot irc_param(1..2) call sites.
 ; COPT replaces ld l,N / call _irc_param with one call.
 ; -----------------------------------------------------------------------------
 EXTERN _irc_param
-_irc_param_0:
-    ld l, 0x00
-    jp _irc_param
-
 _irc_param_1:
     ld l, 0x01
     jp _irc_param
@@ -127,31 +123,6 @@ _ld_hl_ix6:
     ld h,(ix+7)
     ret
 
-_ld_hl_ixm4:
-    ld l,(ix-4)
-    ld h,(ix-3)
-    ret
-PUBLIC _ld_de_ixm2
-_ld_de_ixm2:
-    ld e,(ix-2)
-    ld d,(ix-1)
-    ret
-PUBLIC _ld_hl_ixm5
-_ld_hl_ixm5:
-    ld l,(ix-5)
-    ld h,(ix-4)
-    ret
-PUBLIC _ld_hl_ixm7
-_ld_hl_ixm7:
-    ld l,(ix-7)
-    ld h,(ix-6)
-    ret
-PUBLIC _ld_hl_ixm3
-_ld_hl_ixm3:
-    ld l,(ix-3)
-    ld h,(ix-2)
-    ret
-
 ; -----------------------------------------------------------------------------
 ; IX store helpers: (ix+N/ix+N+1) = HL ? 7 bytes each, saves 3 bytes per site
 ; -----------------------------------------------------------------------------
@@ -174,6 +145,47 @@ _rx_pos_reset:
     ld (_rx_pos), hl
     ret
 
+; Exact-equivalence COPT-47..54 leaf helpers (preserve all flags/regs identically).
+EXTERN _deferred_wrap_start
+EXTERN _pagination_active
+EXTERN _overlay_mode
+EXTERN _config_dirty
+PUBLIC _cmp_rx_last_len_de, _tst_pkt_txt, _dws_pkt_txt
+PUBLIC _tst_ixm1, _tst_ixm2, _tst_pag_act, _tst_ovl_mode, _set_config_dirty
+_cmp_rx_last_len_de:
+    ld hl, (_rx_last_len)
+    xor a
+    sbc hl, de
+    ret
+_tst_pkt_txt:
+    ld hl, (_pkt_txt)
+    ld a, (hl)
+    or a
+    ret
+_dws_pkt_txt:
+    ld hl, (_pkt_txt)
+    jp _deferred_wrap_start
+_tst_ixm1:
+    ld a, (ix-1)
+    or a
+    ret
+_tst_ixm2:
+    ld a, (ix-2)
+    or a
+    ret
+_tst_pag_act:
+    ld a, (_pagination_active)
+    or a
+    ret
+_tst_ovl_mode:
+    ld a, (_overlay_mode)
+    or a
+    ret
+_set_config_dirty:
+    ld hl, _config_dirty
+    ld (hl), 1
+    ret
+
 ; -----------------------------------------------------------------------------
 ; reset_rx_state: rb_head = rb_tail = rx_pos = rx_overflow = 0
 ; 3 call sites in C -> saves ~3 bytes per site vs inline stores
@@ -181,12 +193,17 @@ _rx_pos_reset:
 _reset_rx_state:
     xor a
     ld (_rx_overflow), a
+    ld (_rx_loss_pending), a
+IFDEF SPECTALK_NEXT
+EXTERN _next_uart_gap
+    ld (_next_uart_gap), a
+ENDIF
     call _rx_pos_reset        ; HL = 0 after return
     ld (_rb_head), hl
     ld (_rb_tail), hl
     ret
 
-; A transport gap invalidates every queued byte, not the oldest queued line.
+; An overlay owns the ring, so no queued byte may be inspected or changed.
 ; Clobbers AF/HL only. The next accepted line must start after a later LF.
 PUBLIC _rx_discard_pending
 _rx_discard_pending:
@@ -194,18 +211,40 @@ _rx_discard_pending:
     ld (_rb_tail), hl
     ld a, 1
     ld (_rx_overflow), a
+    ld (_rx_loss_pending), a
     jp _rx_pos_reset
 
 ; Release overlay scratch without forgetting an interrupted receive line.
 ; Native Next overlays never overwrite the ring; retain its queued bytes.
+IFDEF SPECTALK_SPECTRANEXT
+EXTERN _spxn_work_page, _spxn_overlay_page
+ENDIF
 PUBLIC _overlay_rx_release
 _overlay_rx_release:
+IFNDEF SPECTALK_NEXT
+    ; ABOUT keeps its partial line live; its loader never refills the ring.
+    ld a, (_overlay_mode)
+    cp 2
+    ret z
+ENDIF
     ld hl, (_rx_pos)
     ld a, h
     or l
     ld hl, _rx_overflow
     or (hl)
 IFNDEF SPECTALK_NEXT
+IFDEF SPECTALK_SPECTRANEXT
+    ; Dedicated cache images leave the ring intact; rx_line still needs release.
+    push af
+    ld a, (_spxn_work_page)
+    ld hl, _spxn_overlay_page
+    cp (hl)
+    jr z, overlay_release_work
+    pop af
+    jr overlay_release_checked
+overlay_release_work:
+    pop af
+ENDIF
     ld hl, (_rb_head)
     ld de, (_rb_tail)
     ld (_rb_tail), hl
@@ -213,6 +252,9 @@ IFNDEF SPECTALK_NEXT
     sbc hl, de
     or h
     or l
+ENDIF
+IFDEF SPECTALK_SPECTRANEXT
+overlay_release_checked:
 ENDIF
     ret z
     ld a, 1
@@ -260,19 +302,31 @@ _restore_input:
 ; -----------------------------------------------------------------------------
 EXTERN _overlay_mode
 EXTERN _notif_timeout
+EXTERN _notif_pm_nick
 EXTERN _clear_main
 EXTERN _notif_clear
 PUBLIC _overlay_exit_full
 _overlay_exit_full:
-    call _overlay_rx_release
+    ; Inbox returns RX ownership after each render; closing must preserve it.
+    ld a, (_overlay_mode)
+    cp 7                        ; OVERLAY_INBOX
+    call nz, _overlay_rx_release
     xor a
     ld (_overlay_mode), a
+    ld (_notif_pm_nick), a
     ld l, a
     ld h, a
     ld (_notif_timeout), hl
     inc a                       ; a = 1
     ld (_cursor_visible), a
+    ld a, (_pane_split)
+    or a
+    jr z, oef_clear
+    call _split_layout          ; split view: both panes and the headers again
+    jr oef_cleared
+oef_clear:
     call _clear_main
+oef_cleared:
     call _notif_clear
     jp _redraw_input_full       ; tail call
 
@@ -306,19 +360,6 @@ ss_loop:
 ; For copy_n (void): jp (hl) returns directly ? no push/ret needed.
 ; For stricmp/stristr: exx/push/exx/ret swaps return value and ret addr.
 ; -----------------------------------------------------------------------------
-
-; COPT-32: st_copy_n (void return ? 24 sites, saves 4B each)
-EXTERN _st_copy_n
-PUBLIC _st_copy_n_cleanup
-_st_copy_n_cleanup:
-    pop hl              ; HL = return address
-    exx                 ; save in HL'. Main regs = former alt set.
-    call _st_copy_n     ; params at correct stack positions
-    pop af              ; cleanup param 1 (2 bytes)
-    pop af              ; cleanup param 2 (2 bytes)
-    inc sp              ; cleanup param 3 (1 byte)
-    exx                 ; restore: HL = return address
-    jp (hl)             ; return without push/ret
 
 ; -----------------------------------------------------------------------------
 ; Common beep core:
@@ -357,12 +398,11 @@ _mention_beep:
     or a
     ret z                   ; Si beep_enabled == 0, salir
 IFDEF SPECTALK_NEXT
+    EXTERN nextreg_read
     call sound_speed_35
-    push de
     ld hl, 2500
     ld c, 0x18
     call _beep_core
-    pop de
     jr sound_speed_restore
 ELSE
     ld hl, 2500             ; M?s largo
@@ -401,26 +441,19 @@ IFDEF SPECTALK_NEXT
 
 ; Beeper sounds are timed in T-states, so they are played at 3.5 MHz on any
 ; Next CPU speed and the selected speed is restored afterwards.
-; sound_speed_35: E = previous NextReg $07 speed. Uses A, BC.
 sound_speed_35:
-    ld bc, 0x243B
     ld a, 0x07
-    out (c), a
-    inc b
-    in a, (c)
+    call nextreg_read       ; A = reg $07, BC = $253B
     and 0x03
     ld e, a
     xor a
     out (c), a              ; 3.5 MHz
     ret
 
-; In: E = speed saved by sound_speed_35. Uses A, BC.
+; In: E = speed saved by sound_speed_35. Uses A.
 sound_speed_restore:
-    ld bc, 0x243B
-    ld a, 0x07
-    out (c), a
-    inc b
-    out (c), e
+    ld a, e
+    DEFB 0xED, 0x92, 0x07   ; NEXTREG $07, A
     ret
 ELSE
     ret
@@ -431,27 +464,26 @@ ENDIF
 ; Verifica Caps Shift + 2 y actualiza _caps_lock_mode
 ; -----------------------------------------------------------------------------
 _check_caps_toggle:
-    ld bc, 0xFEFE
-    in a, (c)
+    ld a, 0xFE
+    in a, (0xFE)
     rra
     jr c, caps_no_combo
 
-    ld bc, 0xF7FE
-    in a, (c)
+    ld a, 0xF7
+    in a, (0xFE)
     bit 1, a
     jr nz, caps_no_combo
 
-    ld a, (_caps_latch)
+    ld hl, _caps_latch
+    ld a, (hl)
     or a
     ret nz
+    inc (hl)            ; latch = 1
 
     ld hl, _caps_lock_mode
     ld a, (hl)
     xor 1
     ld (hl), a
-    
-    ld hl, _caps_latch
-    ld (hl), 1
     ret
 
 caps_no_combo:
@@ -464,36 +496,57 @@ caps_no_combo:
 ; Retorna 1 (en HL) si Caps Shift est? pulsado limpiamente
 ; -----------------------------------------------------------------------------
 _key_shift_held:
-    ld bc, 0xFEFE
-    in a, (c)
+    ld hl, 0
+    ld a, 0xFE
+    in a, (0xFE)
     rra
-    jr c, shift_not_held
+    ret c
 
-    ld bc, 0xF7FE
-    in a, (c)
+    ld a, 0xF7
+    in a, (0xFE)
     cpl
     and 0x1F
-    jr nz, shift_not_held
+    ret nz
 
-    ld bc, 0xEFFE
-    in a, (c)
+    ld a, 0xEF
+    in a, (0xFE)
     cpl
     and 0x1F
-    jr nz, shift_not_held
+    ret nz
 
     ; BREAK is CAPS SHIFT+SPACE and word navigation is CAPS SHIFT+SYMBOL SHIFT.
     ; Neither should count as a clean typing shift for cursor/case state.
-    ld bc, 0x7FFE
-    in a, (c)
+    ld a, 0x7F
+    in a, (0xFE)
     cpl
     and 0x03
-    jr nz, shift_not_held
+    ret nz
 
-    ld hl, 1
+    inc l
     ret
 
-shift_not_held:
-    ld hl, 0
+PUBLIC _about_keepalive_rebaseline, _zero_session_state, _zero_names_state, _zero_search_state
+_about_keepalive_rebaseline:
+    ld hl, _server_silence_frames
+    ld b, KEEPALIVE_ZERO_END - _server_silence_frames
+    jr zero_hl_b
+_zero_search_state:
+    ld hl, _buffer_pressure
+    ld b, SEARCH_ZERO_END - _buffer_pressure
+    jr zero_hl_b
+_zero_names_state:
+    ld hl, _names_pending
+    ld b, NAMES_ZERO_END - _names_pending
+    jr zero_hl_b
+_zero_session_state:
+    ld hl, _server_silence_frames
+    ld b, SESSION_ZERO_END - _server_silence_frames
+zero_hl_b:
+    xor a
+zero_hl_b_loop:
+    ld (hl), a
+    inc hl
+    djnz zero_hl_b_loop
     ret
 
 

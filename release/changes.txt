@@ -1,6 +1,10 @@
-Automatic IRC service login
-Spectranext: launch from the web
-New colour globe on Next
-Better clock on Next and Spectranext
-Safer saving of settings
+128K & divMMC RAM screen caching
+Theme 4 Alto + wireframe !about
+!inbox mention viewer
+New banner + Next Layer 2 look
+!font bow: second 4x8 main font
+Compact Ikkle-4 channel switcher
+DivTIESUS RTC + CTCP TIME replies
+Faster 64-col text & RX engine
+Split view: two windows (!split)
 And much, much more!
